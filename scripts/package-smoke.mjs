@@ -151,6 +151,7 @@ assert.ok(
 const help = await runBin(['--help']);
 assert.ok(help.stdout.includes('docsdown'), 'The help names the command');
 assert.ok(help.stdout.includes('update'), 'The help lists the update subcommand');
+assert.ok(help.stdout.includes('list'), 'The help lists the list subcommand');
 
 /**
  * A documentation site on the loopback interface that serves one Markdown page, so the archive run
@@ -176,13 +177,19 @@ const archive = join(consumer, 'archive');
 
 try {
   const { port } = server.address();
-  const download = await runBin([
-    `http://127.0.0.1:${port}/docs`,
-    '--output',
-    archive,
-    '--single-page',
-  ]);
+  const sourceUrl = `http://127.0.0.1:${port}/docs`;
+  const download = await runBin([sourceUrl, '--output', archive, '--single-page']);
   assert.ok(download.stdout.includes('Saved 1 page(s)'), download.stdout);
+
+  const localDownload = await runBin([sourceUrl, '--local', '--name', 'smoke', '--single-page']);
+  assert.ok(localDownload.stdout.includes('Saved 1 page(s)'), localDownload.stdout);
+
+  const listed = await runBin(['list', '--local', '--json']);
+  const listing = JSON.parse(listed.stdout);
+  assert.equal(listing.archives.length, 1);
+  assert.equal(listing.archives[0].name, 'smoke');
+  assert.equal(listing.archives[0].scope, 'local');
+  assert.equal(listing.archives[0].status, 'success');
 } finally {
   server.closeAllConnections();
   server.close();

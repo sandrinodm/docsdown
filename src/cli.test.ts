@@ -1,3 +1,4 @@
+import { Schema } from 'effect';
 import { execFile } from 'node:child_process';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -12,10 +13,38 @@ const execute = promisify(execFile);
 const temporaryDirectories: Array<string> = [];
 const cliPath = path.join(import.meta.dirname, 'cli.ts');
 
+const ListOutputSchema = Schema.fromJsonString(
+  Schema.Struct({
+    schemaVersion: Schema.Literal(1),
+    archives: Schema.Array(
+      Schema.Struct({
+        name: Schema.String,
+        scope: Schema.Literals(['local', 'global', 'custom']),
+        path: Schema.String,
+        contentPath: Schema.String,
+        source: Schema.String,
+        provider: Schema.Literals(['website', 'github']),
+        lastSyncedAt: Schema.NullOr(Schema.String),
+        status: Schema.Literals(['success', 'partial', 'missing-manifest']),
+        pagesDownloaded: Schema.NullOr(Schema.Finite),
+        failures: Schema.NullOr(Schema.Finite),
+      }),
+    ),
+    invalid: Schema.Array(Schema.Unknown),
+  }),
+);
+
 const runCli = (...args: Array<string>) =>
   execute(process.execPath, [cliPath, ...args], {
     cwd: path.resolve(import.meta.dirname, '..'),
     env: { ...process.env, GITHUB_TOKEN: '' },
+    timeout: 15_000,
+  });
+
+const runCliIsolated = (cwd: string, home: string, ...args: Array<string>) =>
+  execute(process.execPath, [cliPath, ...args], {
+    cwd,
+    env: { ...process.env, HOME: home, USERPROFILE: home, GITHUB_TOKEN: '' },
     timeout: 15_000,
   });
 
@@ -154,6 +183,11 @@ describe('CLI migration compatibility', () => {
     const server = await fixture();
     try {
       await expect(runCli(server.url)).rejects.toMatchObject({ code: 1 });
+      await expect(runCli('update')).rejects.toMatchObject({ code: 1 });
+      await expect(runCli(server.url, '--local', '--global')).rejects.toMatchObject({ code: 1 });
+      await expect(
+        runCli(server.url, '--output', server.outputDirectory, '--name', 'bad'),
+      ).rejects.toMatchObject({ code: 1 });
       await expect(
         runCli(server.url, '--output', server.outputDirectory, '--concurrency', '0'),
       ).rejects.toMatchObject({
@@ -168,4 +202,66 @@ describe('CLI migration compatibility', () => {
       await server.close();
     }
   });
+
+  it(
+    'downloads, updates, and lists archives across --local and --global',
+    { timeout: 20_000 },
+    async () => {
+      const server = await fixture();
+      const workspace = await mkdtemp(path.join(tmpdir(), 'docsdown-cli-local-'));
+      const home = await mkdtemp(path.join(tmpdir(), 'docsdown-cli-home-'));
+      temporaryDirectories.push(workspace, home);
+      try {
+        const localDownload = await runCliIsolated(workspace, home, server.url, '--local');
+        expect(localDownload.stdout).toContain('Saved 2 page(s)');
+
+        const globalDownload = await runCliIsolated(
+          workspace,
+          home,
+          server.url,
+          '--global',
+          '--name',
+          'demo-docs',
+        );
+        expect(globalDownload.stdout).toContain('Saved 2 page(s)');
+        expect(globalDownload.stdout).toContain(path.join(home, '.docsdown', 'demo-docs'));
+
+        server.changeContent();
+        const localUpdate = await runCliIsolated(workspace, home, 'update', '--local');
+        expect(localUpdate.stdout).toContain('Updated 1 of 1 configured archive(s).');
+
+        const globalUpdate = await runCliIsolated(workspace, home, 'update', '--global');
+        expect(globalUpdate.stdout).toContain('Updated 1 of 1 configured archive(s).');
+
+        const listedJson = await runCliIsolated(workspace, home, 'list', '--json');
+        const payload = Schema.decodeSync(ListOutputSchema)(listedJson.stdout);
+        expect(payload.schemaVersion).toBe(1);
+        expect(payload.invalid).toEqual([]);
+        expect(payload.archives).toHaveLength(2);
+        expect(payload.archives[0]).toMatchObject({
+          scope: 'local',
+          source: server.url,
+          provider: 'website',
+          status: 'success',
+          pagesDownloaded: 2,
+          failures: 0,
+        });
+        expect(payload.archives[0]?.lastSyncedAt).toEqual(expect.any(String));
+        expect(payload.archives[1]).toMatchObject({
+          scope: 'global',
+          name: 'demo-docs',
+          path: path.join(home, '.docsdown', 'demo-docs'),
+          contentPath: path.join(home, '.docsdown', 'demo-docs', 'content'),
+          status: 'success',
+          pagesDownloaded: 2,
+        });
+
+        const listedText = await runCliIsolated(workspace, home, 'list', '--global');
+        expect(listedText.stdout).toContain('[global] demo-docs');
+        expect(listedText.stdout).toContain('Last synced:');
+      } finally {
+        await server.close();
+      }
+    },
+  );
 });
