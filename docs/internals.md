@@ -76,6 +76,12 @@ Every filesystem mutation passes through one canonical output boundary:
 - `docsdown update` ignores `docsdown.json` files inside an archive's `content/` and `media/` trees, so downloaded content can never act as an update configuration.
 - Malformed percent-encoding in remote links is tolerated; it cannot abort a run.
 
-The path passed to `--output` is the trust anchor. If that path is itself a symlink, its canonical target becomes the archive root. The boundary protects against remote path input and pre-existing redirected paths. As with other portable filesystem tools, the output tree should not be concurrently mutated by an untrusted local process while a run is in progress.
+Trust anchors and locking:
+
+- **Custom (`--output <directory>`):** The user-supplied path is the trust anchor. If that path is itself a symlink, its canonical target becomes the archive root.
+- **Collections (`--local` `./.docs` and `--global` `~/.docsdown`):** The collection root is the trust anchor (if the collection root itself is a symlink, its canonical target becomes the collection root). Every archive child beneath it must be a portable single path segment (at most 80 characters, rejecting path separators, reserved characters, dot-only names, trailing dots/spaces, and Windows device names including `COM¹`–`COM³` and `LPT¹`–`LPT³`; derived slugs are transformed safely into portable names). Pre-existing symlinked or non-directory children are rejected, and existing `docsdown.json` and legacy `.docsdown.json` paths are verified through the boundary with `lstat` before writes begin (both during direct downloads and during `docsdown update`).
+- **Per-archive locking & safe discovery:** Every download and update (`--local`, `--global`, `--output`, and `docsdown update`) acquires an exclusive `.docsdown.lock` file inside the physical archive root itself, so all entry points and case-insensitive filesystem aliases contend on the same lock without writing outside the archive. Archive discovery and `docsdown list` use `lstat`, skip transient files that disappear mid-walk, and read only regular files so dangling symlinks, in-flight atomic-write temporaries, or special files (such as FIFOs) cannot abort or hang a listing.
+
+The boundary protects against remote path input and pre-existing redirected paths. As with other portable filesystem tools, the output tree should not be concurrently mutated by an untrusted local process while a run is in progress.
 
 Please report vulnerabilities privately as described in [SECURITY.md](../SECURITY.md).

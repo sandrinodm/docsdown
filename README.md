@@ -12,7 +12,7 @@
 Archive documentation websites and GitHub repositories as searchable, offline Markdown, including referenced images and videos.
 
 ```bash
-pnpx docsdown https://orpc.unnoq.com/docs --output ./docs/orpc
+pnpx docsdown https://orpc.unnoq.com/docs --local
 ```
 
 `docsdown` prefers first-party Markdown, converts HTML only when necessary, preserves the source hierarchy, rewrites links for local navigation, and records every page in a machine-readable manifest. Each archive is reproducible and can be refreshed later with one command.
@@ -23,6 +23,7 @@ pnpx docsdown https://orpc.unnoq.com/docs --output ./docs/orpc
 - [Why docsdown?](#why-docsdown)
 - [Installation](#installation)
 - [Usage](#usage)
+- [Listing archives](#listing-archives)
 - [Updating archives](#updating-archives)
 - [Using with AI coding agents](#using-with-ai-coding-agents)
 - [How content is acquired](#how-content-is-acquired)
@@ -33,23 +34,23 @@ pnpx docsdown https://orpc.unnoq.com/docs --output ./docs/orpc
 
 ## Quick start
 
-Download a documentation website or GitHub repository. `--output` is the exact archive directory:
+Download a documentation website or GitHub repository into a project-local `.docs` folder (`--local`), a shared `~/.docsdown` folder (`--global`), or an exact folder of your choice (`--output`):
 
 ```console
-$ pnpx docsdown https://github.com/sindresorhus/p-map --output ./docs/p-map
+$ pnpx docsdown https://github.com/sindresorhus/p-map --local
 Downloaded .github/security.md
 Downloaded readme.md
 
 Saved 2 page(s), 0 discovery index(es), and 0 media file(s).
-Archive: /path/to/project/docs/p-map
+Archive: /path/to/project/.docs/sindresorhus-p-map
 Provider: github
 ```
 
 The archive contains Markdown pages, localized media when pages reference any, and bookkeeping files:
 
 ```text
-docs/
-└── p-map/
+.docs/
+└── sindresorhus-p-map/
     ├── content/
     │   ├── readme.md
     │   └── .github/
@@ -61,16 +62,22 @@ docs/
 Search it with any local tool:
 
 ```bash
-rg -n "concurrency" docs/p-map
+rg -n "concurrency" .docs/sindresorhus-p-map
 ```
 
-Refresh every archive beneath `./docs` later:
+List installed local and global archives (including paths and last sync timestamps):
 
 ```bash
-pnpx docsdown update
+pnpx docsdown list
 ```
 
-There is no separate configuration step. A successful initial download creates `docsdown.json` automatically.
+Refresh every archive beneath `./.docs` later:
+
+```bash
+pnpx docsdown update --local
+```
+
+There is no separate configuration step. A successful initial download creates `docsdown.json` automatically. Add `.docs/` to `.gitignore` if you prefer not to commit downloaded archives.
 
 ## Why docsdown?
 
@@ -81,7 +88,7 @@ Documentation is often optimized for browsers, not for local search, editor navi
 - **Website and GitHub providers:** Crawls documentation sites or reads Markdown and MDX directly from repositories.
 - **Offline navigation:** Rewrites links between downloaded pages and localizes referenced media.
 - **Focused archives:** Downloads one page, one GitHub folder, or several selected repository folders.
-- **Repeatable updates:** Writes `docsdown.json` automatically and refreshes every configured archive with `docsdown update`.
+- **Repeatable updates:** Writes `docsdown.json` automatically and refreshes every configured archive with `docsdown update --local`, `--global`, or `--output`.
 - **Auditable output:** Records page titles, source URLs, strategies, failures, and file digests in `manifest.json`.
 - **Conservative cleanup:** Removes stale generated files only after a complete run and preserves locally edited files.
 
@@ -90,6 +97,8 @@ Documentation is often optimized for browsers, not for local search, editor navi
 `docsdown` requires Node.js 24.11+ or 26+. Run it without installing:
 
 ```bash
+pnpx docsdown <url> --local
+pnpx docsdown <url> --global
 pnpx docsdown <url> --output ./docs/library-name
 ```
 
@@ -97,27 +106,45 @@ Or install the CLI globally:
 
 ```bash
 pnpm add --global docsdown
-docsdown <url> --output ./docs/library-name
+docsdown <url> --global
 ```
 
 ## Usage
 
 ```text
-docsdown <url> --output <directory> [options]
-docsdown update [--output <directory>]
+docsdown <url> (--local | --global | --output <directory>) [options]
+docsdown update (--local | --global | --output <directory>)
+docsdown list [--local] [--global] [--json]
+docsdown list --output <directory> [--json]
 ```
 
 The examples below use `pnpx`.
+
+### Choose a destination
+
+Every download requires exactly one destination flag:
+
+- `--local` (`-l`): stores the archive in `./.docs/<archive-name>`
+- `--global` (`-g`): stores the archive in `~/.docsdown/<archive-name>`
+- `--output <directory>` (`-o`): stores the archive directly in `<directory>` without appending a derived folder name
+
+For `--local` and `--global`, `docsdown` derives a deterministic folder name from the URL (for example `orpc.unnoq.com-docs` or `sindresorhus-p-map`) and refuses to overwrite an existing subfolder whose `docsdown.json` belongs to a different source URL. Pass `--name <slug>` (`-n`) to choose a shorter or custom subfolder name:
+
+```bash
+pnpx docsdown https://tanstack.com/query/latest/docs --local --name tanstack-query
+pnpx docsdown https://orpc.unnoq.com/docs --global --name orpc
+pnpx docsdown https://orpc.unnoq.com/docs --output ./reference/orpc
+```
 
 ### Download a documentation website
 
 The starting path defines the crawl boundary. This downloads `/docs` and pages beneath it, but not the rest of the site:
 
 ```bash
-pnpx docsdown https://tanstack.com/query/latest/docs --output ./docs/tanstack-query
+pnpx docsdown https://tanstack.com/query/latest/docs --local --name tanstack-query
 ```
 
-`--output` is required and names the archive itself. docsdown does not append a hostname or repository name. Use a distinct child directory such as `./docs/orpc` for each library when maintaining several archives.
+When using `--output`, the path names the archive itself and `docsdown` does not append a hostname or repository name. Use a distinct child directory such as `./docs/orpc` for each library when maintaining several custom archives.
 
 Website crawls also use `llms.txt` and `llms-full.txt` indexes when a site publishes them. See [LLM discovery indexes](#llm-discovery-indexes).
 
@@ -246,6 +273,25 @@ Normal output reports completed pages. Use `--verbose` to see probes, page reque
 pnpx docsdown https://example.com/docs --verbose --output ./docs/example
 ```
 
+## Listing archives
+
+`docsdown list` inspects installed archives and reports their names, scopes, archive and `content/` paths, source URLs, providers, last sync timestamps, statuses, and counts. Without scope flags, it scans both `./.docs` and `~/.docsdown`:
+
+```bash
+pnpx docsdown list
+pnpx docsdown list --local
+pnpx docsdown list --global
+pnpx docsdown list --output ./reference
+```
+
+Pass `--json` for machine-readable output that coding agents and scripts can parse directly:
+
+```bash
+pnpx docsdown list --json
+```
+
+Each entry in `archives` includes `name`, `scope`, `path`, `contentPath`, `configPath`, `manifestPath`, `source`, `provider`, `lastSyncedAt`, `status`, `pagesDownloaded`, `indexesDownloaded`, `mediaDownloaded`, `truncated`, and `failures`. Invalid `docsdown.json` files are reported in `invalid` without hiding healthy archives.
+
 ## Updating archives
 
 Every completed download writes a token-free `docsdown.json` beside `manifest.json`. It contains everything needed to reproduce the archive:
@@ -266,18 +312,22 @@ Every completed download writes a token-free `docsdown.json` beside `manifest.js
 }
 ```
 
-`docsdown update` refreshes every configured archive beneath `./docs`. Pass `--output` to search another parent directory:
+`docsdown update` requires `--local`, `--global`, or `--output <directory>` so updates stay explicit:
 
 ```bash
+pnpx docsdown update --local
+pnpx docsdown update --global
 pnpx docsdown update --output ./reference
 ```
+
+> Upgrading from v0.4 or earlier? Pass `docsdown update --output ./docs` to refresh archives stored under the old default `./docs` directory (`--local` searches `./.docs`).
 
 Configuration files are discovered recursively. Archives update sequentially so their individual concurrency limits do not multiply unexpectedly. Invalid configs and failed or partial downloads are reported after every other archive has been attempted, and the command exits unsuccessfully when any update remains incomplete.
 
 Private repositories still require a runtime token:
 
 ```bash
-GITHUB_TOKEN=github_pat_... pnpx docsdown update
+GITHUB_TOKEN=github_pat_... pnpx docsdown update --local
 ```
 
 ## Using with AI coding agents
@@ -369,23 +419,41 @@ Common aliases of one page, such as `/guide`, `/guide/`, `/guide.md`, and `/guid
 
 ### Download options
 
-| Option                     |  Default | Description                                                                                |
-| -------------------------- | -------: | ------------------------------------------------------------------------------------------ |
-| `--output, -o <directory>` | required | Exact destination directory for this archive.                                              |
-| `--concurrency, -c <n>`    |      `2` | Maximum simultaneous page, discovery index, or media requests within one archive.          |
-| `--max-pages <n>`          |     none | Optional ceiling for selected or crawled Markdown pages; omitted downloads the full scope. |
-| `--max-media-mb <n>`       |    `100` | Maximum size of one referenced media file.                                                 |
-| `--single-page`            |      off | Stops after one selected page; use a GitHub blob URL to select an exact repository file.   |
-| `--keep-stale`             |      off | Disables stale-file deletion for this archive while retaining ownership metadata.          |
-| `--verbose`                |      off | Prints probes, requests, and skipped media.                                                |
-| `--provider <provider>`    |   `auto` | Selects `auto`, `website`, or `github`.                                                    |
-| `--include <path>`         |     none | Adds a GitHub path to the selection; repeat the flag for multiple paths.                   |
+| Option                     | Default | Description                                                                                         |
+| -------------------------- | ------: | --------------------------------------------------------------------------------------------------- |
+| `--local, -l`              |     off | Store the archive beneath `./.docs/<name>`.                                                         |
+| `--global, -g`             |     off | Store the archive beneath `~/.docsdown/<name>`.                                                     |
+| `--output, -o <directory>` |    none | Custom exact destination directory for this archive (mutually exclusive with `--local`/`--global`). |
+| `--name, -n <name>`        | derived | Archive folder name beneath `--local` or `--global` (cannot be combined with `--output`).           |
+| `--concurrency, -c <n>`    |     `2` | Maximum simultaneous page, discovery index, or media requests within one archive.                   |
+| `--max-pages <n>`          |    none | Optional ceiling for selected or crawled Markdown pages; omitted downloads the full scope.          |
+| `--max-media-mb <n>`       |   `100` | Maximum size of one referenced media file.                                                          |
+| `--single-page`            |     off | Stops after one selected page; use a GitHub blob URL to select an exact repository file.            |
+| `--keep-stale`             |     off | Disables stale-file deletion for this archive while retaining ownership metadata.                   |
+| `--verbose`                |     off | Prints probes, requests, and skipped media.                                                         |
+| `--provider <provider>`    |  `auto` | Selects `auto`, `website`, or `github`.                                                             |
+| `--include <path>`         |    none | Adds a GitHub path to the selection; repeat the flag for multiple paths.                            |
 
 ### Update options
 
-| Option                     |  Default | Description                                               |
-| -------------------------- | -------: | --------------------------------------------------------- |
-| `--output, -o <directory>` | `./docs` | Directory searched recursively for `docsdown.json` files. |
+Exactly one of `--local`, `--global`, or `--output` is required:
+
+| Option                     | Default | Description                                                |
+| -------------------------- | ------: | ---------------------------------------------------------- |
+| `--local, -l`              |     off | Refresh every configured archive beneath `./.docs`.        |
+| `--global, -g`             |     off | Refresh every configured archive beneath `~/.docsdown`.    |
+| `--output, -o <directory>` |    none | Custom directory searched recursively for `docsdown.json`. |
+
+### List options
+
+With no scope flags, `docsdown list` inspects both `./.docs` and `~/.docsdown`:
+
+| Option                     | Default | Description                                                   |
+| -------------------------- | ------: | ------------------------------------------------------------- |
+| `--local, -l`              |     off | Include archives beneath `./.docs`.                           |
+| `--global, -g`             |     off | Include archives beneath `~/.docsdown`.                       |
+| `--output, -o <directory>` |    none | Inspect a custom directory instead of `--local` / `--global`. |
+| `--json`                   |     off | Print machine-readable JSON for agents and scripts.           |
 
 The Effect CLI runtime also supplies `--help`, `--version`, shell completions, log-level selection, and interactive wizard mode. Run `docsdown --help` or `docsdown update --help` for generated help.
 
@@ -403,7 +471,7 @@ The Effect CLI runtime also supplies `--help`, `--version`, shell completions, l
 
 ## Security
 
-Remote documentation is treated as untrusted input: page URLs, repository paths, media references, and manifest records cannot write outside the directory passed to `--output`. See [docs/internals.md](docs/internals.md#filesystem-safety) for the full filesystem boundary.
+Remote documentation is treated as untrusted input: page URLs, repository paths, media references, and manifest records cannot write outside the resolved archive destination (`--local`, `--global`, or `--output`). See [docs/internals.md](docs/internals.md#filesystem-safety) for the full filesystem boundary.
 
 Please report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 

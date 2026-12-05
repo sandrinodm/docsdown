@@ -1,21 +1,41 @@
 ---
 name: use-local-docs
-description: Use locally downloaded docsdown documentation for library-dependent development, debugging, configuration, tests, and code reviews. Applies when a project contains documentation archives in docs/libraries, downloaded-docs, or another directory with docsdown.json files.
+description: Use locally or globally downloaded docsdown documentation for library-dependent development, debugging, configuration, tests, and code reviews. Applies when a project has archives in .docs, ~/.docsdown, docs/libraries, or another directory with docsdown.json files.
 ---
 
 # Use local docs
 
-Use locally downloaded library documentation as a working reference when developing in a project with docsdown archives. Read the matching pages before relying on remembered APIs, configuration, or integration patterns.
+Use locally or globally downloaded library documentation as a working reference when developing in a project with docsdown archives. Read the matching pages before relying on remembered APIs, configuration, or integration patterns.
 
 ## Find the archives
 
-Start with the project's instructions and documentation index, often `docs/libraries/README.md`. Use the configured location when one is documented. Otherwise, discover archives from the project root:
+Start by listing installed archives across the project-local `.docs` directory and the user-global `~/.docsdown` directory:
 
 ```sh
-rg --files --no-ignore -g 'docsdown.json' -g '!**/node_modules/**' -g '!**/.git/**'
+docsdown list --json
 ```
 
-The directory containing `docsdown.json` is an archive root. Its configuration identifies the original source and download scope; `manifest.json` indexes downloaded pages, file paths, timestamps, and failures. Website archives and GitHub archives have different layouts, so use the manifest to locate pages when filenames are unclear.
+Each entry reports `name`, `scope` (`local`, `global`, or `custom`), `path`, `contentPath`, `source`, `provider`, `lastSyncedAt`, `status`, `pagesDownloaded`, `truncated`, and `failures`. Pass `--output <directory>` if the project stores archives in a custom folder (for example `docs/libraries`).
+
+When `docsdown` is not on `PATH` or archives live in a custom location, fall back to the project's documented directory or discover `docsdown.json` and legacy `.docsdown.json` files directly across the project tree (including hidden directories such as `.docs`) and `~/.docsdown` when it exists:
+
+```sh
+if [ -d "$HOME/.docsdown" ]; then
+  rg --files --hidden --no-ignore \
+    -g 'docsdown.json' -g '.docsdown.json' \
+    -g '!**/node_modules/**' -g '!**/.git/**' \
+    . "$HOME/.docsdown"
+else
+  rg --files --hidden --no-ignore \
+    -g 'docsdown.json' -g '.docsdown.json' \
+    -g '!**/node_modules/**' -g '!**/.git/**' \
+    .
+fi
+```
+
+Ignore any match inside an archive's generated `content/` or `media/` directory — including in-progress archives that currently contain `.docsdown.lock` before `docsdown.json` is written (keep top-level archives even if an archive itself is named `content` or `media`, such as `.docs/content/docsdown.json`).
+
+The directory containing a top-level `docsdown.json` (or legacy `.docsdown.json`, outside any archive's `content/` or `media/` directory) is an archive root. Its configuration identifies the original source and download scope; `manifest.json` indexes downloaded pages, file paths, timestamps, and failures. Website archives and GitHub archives have different layouts, so use the manifest to locate pages when filenames are unclear.
 
 Choose the archive that matches the project's dependency and runtime. Check installed versions in package manifests and lockfiles against the documentation's version or scope. A download timestamp identifies a snapshot, not the installed library version; a source containing `latest` can change between refreshes.
 

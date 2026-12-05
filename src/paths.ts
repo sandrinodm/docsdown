@@ -36,11 +36,11 @@ export const mediaExtensions = new Set([
 ]);
 
 /**
- * Produces a stable short discriminator for query-specific archive filenames.
+ * Produces a stable short discriminator for query-specific archive filenames and truncated slugs.
  *
  * The hash prevents two URLs with the same path and different queries from overwriting each other.
  */
-const shortHash = (value: string): string =>
+export const shortHash = (value: string): string =>
   createHash('sha256').update(value).digest('hex').slice(0, 10);
 
 /**

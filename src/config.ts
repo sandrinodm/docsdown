@@ -3,8 +3,10 @@ import type { PlatformError } from 'effect';
 import { Effect, FileSystem, Option, Schema } from 'effect';
 import * as path from 'node:path';
 
+import type { OutputBoundary } from './output-boundary.ts';
 import type { ProviderKind, DocumentationDownloadOptions } from './providers.ts';
 
+import { ARCHIVE_LOCK_FILENAME } from './archive-lock.ts';
 import { InvalidOptionsError } from './errors.ts';
 import { encodeIndentedJsonFile, IndentedJsonText } from './json-text.ts';
 import { omitUndefined } from './omit-undefined.ts';
@@ -24,11 +26,13 @@ export const archiveConfigFilename = 'docsdown.json';
 export const legacyArchiveConfigFilename = '.docsdown.json';
 
 /**
- * Every filename that marks a directory as an archive root.
+ * Regular-file markers that identify a directory as an archive root (including in-progress
+ * downloads holding `.docsdown.lock` before `docsdown.json` is written).
  */
-const configFilenames: ReadonlySet<string> = new Set([
+const archiveRootMarkerFilenames: ReadonlySet<string> = new Set([
   archiveConfigFilename,
   legacyArchiveConfigFilename,
+  ARCHIVE_LOCK_FILENAME,
 ]);
 
 /**
@@ -201,7 +205,7 @@ const ArchiveConfigSchema = Schema.Struct({
 /**
  * Parses and validates one untrusted configuration source.
  */
-const decodeArchiveConfig = (source: string) =>
+export const decodeArchiveConfig = (source: string) =>
   Effect.gen(function* () {
     const json = yield* Schema.decodeEffect(IndentedJsonText)(source).pipe(
       Effect.mapError(
@@ -261,6 +265,47 @@ export const readArchiveConfig = Effect.fn('readArchiveConfig')(function* (confi
 });
 
 /**
+ * Inspects a path without following symlinks, returning `undefined` only when the entry is absent.
+ */
+const lstatIfPresent = (fileSystem: FileSystem.FileSystem, targetPath: string) =>
+  fileSystem.lstat(targetPath).pipe(
+    Effect.map((info): FileSystem.File.Info | undefined => info),
+    Effect.catchIf(
+      (error) => error.reason._tag === 'NotFound',
+      () => Effect.undefined,
+    ),
+  );
+
+/**
+ * Verifies that a legacy `.docsdown.json` entry is absent or a regular file inside the verified
+ * boundary so post-download migration cleanup cannot fail on a redirected symlink or directory.
+ */
+export const verifyLegacyConfigEntry = (
+  boundary: OutputBoundary,
+  archiveDirectory: string,
+): Effect.Effect<void, InvalidOptionsError, FileSystem.FileSystem> => {
+  const legacyPath = path.join(archiveDirectory, legacyArchiveConfigFilename);
+  return Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const verified = yield* boundary.resolveFile(legacyPath);
+    const info = yield* lstatIfPresent(fileSystem, verified);
+    if (info !== undefined && info.type !== 'File') {
+      return yield* new InvalidOptionsError({
+        message: `Archive configuration ${legacyPath} must be a regular file`,
+      });
+    }
+
+    return yield* Effect.void;
+  }).pipe(
+    Effect.mapError((error) =>
+      error._tag === 'InvalidOptionsError'
+        ? error
+        : new InvalidOptionsError({ message: error.message }),
+    ),
+  );
+};
+
+/**
  * Archive subdirectories whose files are written from downloaded content.
  */
 const generatedDirectories: ReadonlySet<string> = new Set(['content', 'media']);
@@ -284,23 +329,58 @@ export const discoverArchiveConfigs = Effect.fn('discoverArchiveConfigs')(functi
   const configPaths: Array<string> = [];
 
   /**
+   * Checks whether a specific marker filename currently exists as a regular file inside
+   * `directory`.
+   */
+  const hasRegularMarker = (
+    directory: string,
+    filename: string,
+  ): Effect.Effect<boolean, PlatformError.PlatformError> =>
+    Effect.gen(function* () {
+      const safePath = yield* outputBoundary
+        .resolveFile(path.join(directory, filename))
+        .pipe(Effect.option);
+      if (Option.isNone(safePath)) {
+        return false;
+      }
+
+      const info = yield* lstatIfPresent(fileSystem, safePath.value);
+      return info?.type === 'File';
+    });
+
+  /**
+   * Checks lock-then-config directly on disk so a lock->config handoff between `readDirectory` and
+   * `lstat` can never cause discovery to miss both markers and descend into `content/` or
+   * `media/`.
+   */
+  const isLiveArchiveRoot = (
+    directory: string,
+  ): Effect.Effect<boolean, PlatformError.PlatformError> =>
+    Effect.gen(function* () {
+      if (yield* hasRegularMarker(directory, ARCHIVE_LOCK_FILENAME)) {
+        return true;
+      }
+
+      if (yield* hasRegularMarker(directory, archiveConfigFilename)) {
+        return true;
+      }
+
+      return yield* hasRegularMarker(directory, legacyArchiveConfigFilename);
+    });
+
+  /**
    * Walks verified real directories without allowing recursive discovery to follow symlinks.
    */
   const discover = (directory: string): Effect.Effect<void, PlatformError.PlatformError> =>
     Effect.gen(function* () {
       const entries = yield* fileSystem.readDirectory(directory);
-      // Inside an archive, everything except the root config was produced from remote content. A downloaded file
-      // named `docsdown.json` must never be mistaken for an archive the user configured.
-      const isArchiveRoot = entries.some((entry) => configFilenames.has(entry));
-
-      // A not-yet-migrated archive may briefly hold both names; the current one wins.
-      const hasCurrentConfig = entries.includes(archiveConfigFilename);
+      const verifiedEntries: Array<{
+        readonly entry: string;
+        readonly safePath: string;
+        readonly info: FileSystem.File.Info;
+      }> = [];
 
       for (const entry of entries.toSorted((left, right) => left.localeCompare(right))) {
-        if (isArchiveRoot && generatedDirectories.has(entry)) {
-          continue;
-        }
-
         // Entries that resolve outside the search root, such as escaping symlinks, are skipped silently.
         const safePath = yield* outputBoundary
           .resolveFile(path.join(directory, entry))
@@ -309,15 +389,41 @@ export const discoverArchiveConfigs = Effect.fn('discoverArchiveConfigs')(functi
           continue;
         }
 
-        const info = yield* fileSystem.stat(safePath.value);
+        // Transient files (such as atomic-write temporaries) can disappear between readdir and lstat.
+        const info = yield* lstatIfPresent(fileSystem, safePath.value);
+        if (info === undefined) {
+          continue;
+        }
+
+        verifiedEntries.push({ entry, safePath: safePath.value, info });
+      }
+
+      // Only regular marker files (never a directory named `docsdown.json`) mark an archive root.
+      // Re-checking lock-then-config directly closes the handoff window when `.docsdown.lock` is
+      // released right after `docsdown.json` is written.
+      const isArchiveRoot =
+        verifiedEntries.some(
+          ({ entry, info }) => info.type === 'File' && archiveRootMarkerFilenames.has(entry),
+        ) || (yield* isLiveArchiveRoot(directory));
+
+      // A not-yet-migrated archive may briefly hold both names; the current regular file wins.
+      const hasCurrentConfig = verifiedEntries.some(
+        ({ entry, info }) => info.type === 'File' && entry === archiveConfigFilename,
+      );
+
+      for (const { entry, safePath, info } of verifiedEntries) {
+        if (isArchiveRoot && generatedDirectories.has(entry)) {
+          continue;
+        }
+
         if (info.type === 'Directory') {
-          yield* discover(safePath.value);
+          yield* discover(safePath);
         } else if (
           info.type === 'File' &&
           (entry === archiveConfigFilename ||
             (entry === legacyArchiveConfigFilename && !hasCurrentConfig))
         ) {
-          configPaths.push(safePath.value);
+          configPaths.push(safePath);
         }
       }
     });

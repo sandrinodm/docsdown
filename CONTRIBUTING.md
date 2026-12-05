@@ -23,7 +23,7 @@ pnpm test
 
 ## Changing archive behaviour
 
-`docs/internals.md` is the contract for what docsdown writes and removes. Remote documentation, repository paths, links and manifest records are untrusted: every change that writes, moves or deletes files needs a test that keeps the output inside the `--output` directory. Keep network tests deterministic with a local server or explicit fixtures instead of a public website, and keep test coverage at 100% (`pnpm test:coverage`).
+`docs/internals.md` is the contract for what docsdown writes and removes. Remote documentation, repository paths, links and manifest records are untrusted: every change that writes, moves or deletes files needs a test that keeps the output inside the resolved archive or collection boundary (`--local`, `--global`, or `--output`). Keep network tests deterministic with a local server or explicit fixtures instead of a public website, and keep test coverage at 100% (`pnpm test:coverage`).
 
 ## Before opening a pull request
 
@@ -34,7 +34,7 @@ pnpm pack --out /tmp/docsdown.tgz
 pnpm test:package /tmp/docsdown.tgz
 ```
 
-`test:package` installs the packed tarball into a temporary project, runs the installed `docsdown` bin with `--version` and `--help`, and archives a page from a local server through it.
+`test:package` installs the packed tarball into a temporary project, runs the installed `docsdown` bin with `--version` and `--help`, archives a page from a local server using both `--output` and `--local`, and verifies `docsdown list --local --json`.
 
 ## Commits and releases
 

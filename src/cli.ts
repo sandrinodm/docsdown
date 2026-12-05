@@ -7,8 +7,16 @@ import type { DownloadSummary } from './providers.ts';
 import type { UpdateDocumentationSummary } from './update.ts';
 
 import { archiveConfigFilename } from './config.ts';
+import {
+  acquireDownloadDestination,
+  GLOBAL_DOCS_DIRECTORY,
+  LOCAL_DOCS_DIRECTORY,
+  resolveListTargets,
+  resolveUpdateDestination,
+} from './destination.ts';
 import { InvalidOptionsError } from './errors.ts';
 import { resilientHttpClientLayer } from './http.ts';
+import { encodeArchiveListJson, formatArchiveList, listDocumentationArchives } from './list.ts';
 import { omitUndefined } from './omit-undefined.ts';
 import { packageVersion } from './package.ts';
 import { downloadAndConfigure, updateDocumentationArchives } from './update.ts';
@@ -26,20 +34,59 @@ const urlArgument = Argument.String('url').pipe(
 );
 
 /**
- * Required destination directory in which one documentation archive is created.
+ * Targets the project-local `.docs` collection directory.
  */
-const outputFlag = Flag.String('output').pipe(
-  Flag.withAlias('o'),
-  Flag.withDescription('Required archive destination directory'),
+const localFlag = Flag.Boolean('local').pipe(
+  Flag.withAlias('l'),
+  Flag.withDefault(false),
+  Flag.withoutNegation,
+  Flag.withDescription(`Use the local ./${LOCAL_DOCS_DIRECTORY} directory`),
 );
 
 /**
- * Parent directory searched for managed archives by the update command.
+ * Targets the user-global `~/.docsdown` collection directory.
  */
-const updateOutputDirectory = Flag.String('output').pipe(
+const globalFlag = Flag.Boolean('global').pipe(
+  Flag.withAlias('g'),
+  Flag.withDefault(false),
+  Flag.withoutNegation,
+  Flag.withDescription(`Use the global ~/${GLOBAL_DOCS_DIRECTORY} directory`),
+);
+
+/**
+ * Optional exact destination directory for one custom archive.
+ */
+const outputFlag = Flag.String('output').pipe(
   Flag.withAlias('o'),
-  Flag.withDefault('./docs'),
-  Flag.withDescription('Directory searched recursively for managed archives'),
+  Flag.optional,
+  Flag.withDescription('Custom exact archive destination directory'),
+);
+
+/**
+ * Optional archive folder name override for `--local` and `--global` downloads.
+ */
+const nameFlag = Flag.String('name').pipe(
+  Flag.withAlias('n'),
+  Flag.optional,
+  Flag.withDescription('Archive folder name beneath --local or --global'),
+);
+
+/**
+ * Optional parent directory searched recursively for managed archives by maintenance subcommands.
+ */
+const searchOutputFlag = Flag.String('output').pipe(
+  Flag.withAlias('o'),
+  Flag.optional,
+  Flag.withDescription('Custom directory searched recursively for managed archives'),
+);
+
+/**
+ * Switches `docsdown list` output to machine-readable JSON for agents and scripts.
+ */
+const jsonFlag = Flag.Boolean('json').pipe(
+  Flag.withDefault(false),
+  Flag.withoutNegation,
+  Flag.withDescription('Print discovered archives as JSON'),
 );
 
 /**
@@ -209,10 +256,14 @@ const failIncompleteUpdate = (
 };
 
 /**
- * Root download command with an output flag inherited by maintenance subcommands.
+ * Root download command requiring an explicit `--local`, `--global`, or `--output` destination.
  */
 const downloadCommand = Command.make('docsdown', {
   url: urlArgument,
+  local: localFlag,
+  global: globalFlag,
+  outputDirectory: outputFlag,
+  name: nameFlag,
   concurrency: concurrencyFlag,
   maxPages: maxPagesFlag,
   maxMediaMb: maxMediaMbFlag,
@@ -221,12 +272,14 @@ const downloadCommand = Command.make('docsdown', {
   verbose: verboseFlag,
   provider: providerFlag,
   include: includeFlag,
-  outputDirectory: outputFlag,
 }).pipe(
   Command.withHandler(
     ({
       url,
+      local,
+      global,
       outputDirectory,
+      name,
       concurrency,
       maxPages,
       maxMediaMb,
@@ -236,39 +289,56 @@ const downloadCommand = Command.make('docsdown', {
       provider,
       include,
     }) =>
-      Effect.gen(function* () {
-        const token = yield* githubToken;
-        const summary = yield* downloadAndConfigure({
-          url,
-          outputDirectory,
-          concurrency,
-          maxMediaBytes: maxMediaMb * BYTES_PER_MEGABYTE,
-          singlePage,
-          keepStale,
-          verbose,
-          provider,
-          githubPaths: include,
-          ...omitUndefined({ maxPages: Option.getOrUndefined(maxPages), githubToken: token }),
-        });
-        yield* printDownloadSummary(summary);
-      }).pipe(asUserError),
+      Effect.scoped(
+        Effect.gen(function* () {
+          const destination = yield* acquireDownloadDestination({
+            url,
+            provider,
+            local,
+            global,
+            ...omitUndefined({
+              outputDirectory: Option.getOrUndefined(outputDirectory),
+              name: Option.getOrUndefined(name),
+            }),
+          });
+          const token = yield* githubToken;
+          const summary = yield* downloadAndConfigure({
+            url,
+            outputDirectory: destination.outputDirectory,
+            concurrency,
+            maxMediaBytes: maxMediaMb * BYTES_PER_MEGABYTE,
+            singlePage,
+            keepStale,
+            verbose,
+            provider,
+            githubPaths: include,
+            ...omitUndefined({ maxPages: Option.getOrUndefined(maxPages), githubToken: token }),
+          });
+          yield* printDownloadSummary(summary);
+        }),
+      ).pipe(asUserError),
   ),
   Command.withDescription(
-    'Download a documentation path as local Markdown, preferring native Markdown and preserving media.',
+    'Download a documentation path as local Markdown, preferring native Markdown and preserving media. Choose one of --local, --global, or --output <directory>.',
   ),
 );
 
 /**
- * Maintenance subcommand that refreshes all configured archives under the shared output directory.
+ * Maintenance subcommand that refreshes all configured archives under the chosen destination root.
  */
 const updateCommand = Command.make(
   'update',
-  { outputDirectory: updateOutputDirectory },
-  ({ outputDirectory }) =>
+  { local: localFlag, global: globalFlag, outputDirectory: searchOutputFlag },
+  ({ local, global, outputDirectory }) =>
     Effect.gen(function* () {
+      const searchDirectory = yield* resolveUpdateDestination({
+        local,
+        global,
+        ...omitUndefined({ outputDirectory: Option.getOrUndefined(outputDirectory) }),
+      });
       const token = yield* githubToken;
       const summary = yield* updateDocumentationArchives({
-        outputDirectory,
+        outputDirectory: searchDirectory,
         ...omitUndefined({ githubToken: token }),
       });
       yield* Console.log('');
@@ -279,14 +349,45 @@ const updateCommand = Command.make(
         yield* Console.log(`Failed ${failure.configPath}: ${failure.message}`);
       }
 
-      return yield* failIncompleteUpdate(summary, outputDirectory);
+      return yield* failIncompleteUpdate(summary, searchDirectory);
     }).pipe(asUserError),
-).pipe(Command.withDescription('Refresh every configured documentation archive beneath --output'));
+).pipe(
+  Command.withDescription(
+    'Refresh every configured documentation archive beneath --local, --global, or --output',
+  ),
+);
 
 /**
- * Public CLI command supporting direct downloads and recursive managed updates.
+ * Discovery subcommand that lists installed documentation archives, their paths, and sync metadata.
  */
-export const cli = downloadCommand.pipe(Command.withSubcommands([updateCommand]));
+const listCommand = Command.make(
+  'list',
+  { local: localFlag, global: globalFlag, outputDirectory: searchOutputFlag, json: jsonFlag },
+  ({ local, global, outputDirectory, json }) =>
+    Effect.gen(function* () {
+      const targets = yield* resolveListTargets({
+        local,
+        global,
+        ...omitUndefined({ outputDirectory: Option.getOrUndefined(outputDirectory) }),
+      });
+      const summary = yield* listDocumentationArchives(targets);
+      if (json) {
+        yield* Console.log(yield* encodeArchiveListJson(summary));
+        return;
+      }
+
+      yield* Console.log(formatArchiveList(summary));
+    }).pipe(asUserError),
+).pipe(
+  Command.withDescription(
+    'List installed documentation archives, paths, and last sync status across local and global folders (or one custom --output directory; --output cannot be combined with --local or --global)',
+  ),
+);
+
+/**
+ * Public CLI command supporting direct downloads, managed updates, and archive discovery.
+ */
+export const cli = downloadCommand.pipe(Command.withSubcommands([updateCommand, listCommand]));
 
 /**
  * Production adapters for filesystem, terminal, and Fetch-based HTTP with per-request timeouts and

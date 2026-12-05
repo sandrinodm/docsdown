@@ -10,6 +10,7 @@ const ignoredPatterns = [
   'coverage/**',
   '*.tgz',
   'pnpm-lock.yaml',
+  '.docs/**',
   'downloaded-docs/**',
   'src/html-to-markdown-PROTOTYPE.html',
 ];

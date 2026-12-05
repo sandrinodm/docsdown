@@ -6,8 +6,17 @@ import * as path from 'node:path';
 import type { ArchiveConfig } from './config.ts';
 import type { DocumentationDownloadOptions } from './providers.ts';
 
-import { discoverArchiveConfigs, makeArchiveConfig, writeArchiveConfig } from './config.ts';
+import { acquireArchiveLock } from './archive-lock.ts';
+import {
+  archiveConfigFilename,
+  decodeArchiveConfig,
+  discoverArchiveConfigs,
+  makeArchiveConfig,
+  verifyLegacyConfigEntry,
+  writeArchiveConfig,
+} from './config.ts';
 import { omitUndefined } from './omit-undefined.ts';
+import { makeOutputBoundary } from './output-boundary.ts';
 import { downloadDocumentation } from './providers.ts';
 
 /**
@@ -89,6 +98,27 @@ export const downloadAndConfigure = Effect.fn('downloadAndConfigure')(function* 
 });
 
 /**
+ * Acquires the archive lock, re-reads the verified configuration inside the lock, validates any
+ * legacy `.docsdown.json` entry before writing, and refreshes one archive without racing concurrent
+ * downloads or updates.
+ */
+const updateLockedArchive = (configPath: string, options: UpdateDocumentationOptions) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const archiveDirectory = path.dirname(configPath);
+      yield* acquireArchiveLock(archiveDirectory);
+      const boundary = yield* makeOutputBoundary(archiveDirectory);
+      const source = yield* boundary.readFileString(configPath);
+      const config = yield* decodeArchiveConfig(source);
+      if (path.basename(configPath) === archiveConfigFilename) {
+        yield* verifyLegacyConfigEntry(boundary, archiveDirectory);
+      }
+
+      return yield* downloadAndConfigure(optionsFromConfig(config, configPath, options));
+    }),
+  );
+
+/**
  * Discovers and sequentially refreshes every managed archive beneath one output directory.
  *
  * Individual invalid configurations and failed downloads are reported after all other archives have
@@ -108,19 +138,17 @@ export const updateDocumentationArchives = Effect.fn('updateDocumentationArchive
       continue;
     }
 
-    const result = yield* Effect.result(
-      downloadAndConfigure(optionsFromConfig(entry.config, entry.path, options)),
-    );
+    const result = yield* Effect.result(updateLockedArchive(entry.path, options));
     if (Result.isFailure(result)) {
       failures.push({ configPath: entry.path, message: result.failure.message });
       continue;
     }
 
     const summary = result.success;
-    if (summary.truncated || summary.failures.length > 0) {
+    if (summary.truncated || summary.failures.length > 0 || summary.cleanupFailures > 0) {
       failures.push({
         configPath: entry.path,
-        message: `Archive remained partial: ${summary.failures.length} failure(s), truncated=${summary.truncated}`,
+        message: `Archive remained partial: ${summary.failures.length} failure(s), ${summary.cleanupFailures} cleanup failure(s), truncated=${summary.truncated}`,
       });
       continue;
     }

@@ -4,6 +4,7 @@ import * as path from 'node:path';
 
 import type { OutputBoundary } from './output-boundary.ts';
 
+import { ARCHIVE_LOCK_FILENAME } from './archive-lock.ts';
 import { archiveConfigFilename, legacyArchiveConfigFilename } from './config.ts';
 import { encodeIndentedJsonFile } from './json-text.ts';
 import { makeOutputBoundary } from './output-boundary.ts';
@@ -201,6 +202,7 @@ const bookkeepingFilenames: ReadonlySet<string> = new Set([
   manifestFilename,
   archiveConfigFilename,
   legacyArchiveConfigFilename,
+  ARCHIVE_LOCK_FILENAME,
 ]);
 
 /**
@@ -222,10 +224,24 @@ const portableRelativePath = (rootDirectory: string, filePath: string): string =
   path.relative(rootDirectory, filePath).split(path.sep).join('/');
 
 /**
- * Rejects absolute, traversing, reserved, or non-canonical manifest paths before filesystem use.
+ * Windows drive-letter prefix (such as `C:` or `c:`) rejected on any archive path segment so
+ * drive-relative spellings like `C:.docsdown.lock` or `content/C:guide.md` cannot alias another
+ * file on Windows.
+ */
+const WINDOWS_DRIVE_SEGMENT_PATTERN = /^[a-z]:/i;
+
+/**
+ * Rejects absolute, traversing, drive-relative, reserved, or non-canonical manifest paths before
+ * filesystem use.
  */
 const isSafeArchivePath = (value: string): boolean => {
-  if (!value || value.includes('\\') || path.posix.isAbsolute(value)) {
+  if (
+    !value ||
+    value.includes('\\') ||
+    path.posix.isAbsolute(value) ||
+    value.endsWith('/') ||
+    value.split('/').some((segment) => WINDOWS_DRIVE_SEGMENT_PATTERN.test(segment))
+  ) {
     return false;
   }
 
@@ -239,8 +255,8 @@ const isSafeArchivePath = (value: string): boolean => {
     return false;
   }
 
-  // Bookkeeping files are never owned content, so a tampered manifest cannot get them deleted.
-  return !bookkeepingFilenames.has(normalized);
+  // Bookkeeping files are never owned content (case-insensitively for macOS/Windows volumes).
+  return !bookkeepingFilenames.has(normalized.toLowerCase());
 };
 
 /**
@@ -401,7 +417,7 @@ export const describeArchiveFile = (
  */
 const cleanStaleFile = (outputBoundary: OutputBoundary, rootDirectory: string, file: ArchiveFile) =>
   Effect.gen(function* () {
-    const destination = path.resolve(rootDirectory, ...file.path.split('/'));
+    const destination = path.join(path.resolve(rootDirectory), ...file.path.split('/'));
     if (!(yield* outputBoundary.exists(destination))) {
       return { state: 'removed', file } as const;
     }

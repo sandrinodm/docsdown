@@ -1,5 +1,6 @@
 import { NodeServices } from '@effect/platform-node';
 import { Effect, Schema } from 'effect';
+import { createHash } from 'node:crypto';
 import { access, link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
@@ -7,6 +8,7 @@ import { afterEach, describe, expect, it } from 'vite-plus/test';
 
 import type { ManifestRun } from './manifest.ts';
 
+import { ARCHIVE_LOCK_FILENAME } from './archive-lock.ts';
 import { readJson } from './json.fixture.ts';
 import { describeArchiveFile, finalizeManifest } from './manifest.ts';
 
@@ -304,4 +306,85 @@ describe('archive manifests', () => {
     const manifest = await readJson(ManifestOwnership, path.join(root, 'manifest.json'));
     expect(manifest.ownedFiles.map((file) => file.path)).toEqual(['old.md']);
   });
+
+  it('never removes the active lock file even if a previous manifest names it with a trailing slash', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'docsdown-manifest-lock-'));
+    temporaryDirectories.push(root);
+    const lockPath = path.join(root, ARCHIVE_LOCK_FILENAME);
+    await writeFile(lockPath, '');
+    const emptyDigest = createHash('sha256').update('').digest('hex');
+    await writeFile(
+      path.join(root, 'manifest.json'),
+      JSON.stringify({
+        ownedFiles: [
+          {
+            path: ARCHIVE_LOCK_FILENAME,
+            kind: 'page',
+            url: 'https://example.com/lock',
+            sha256: emptyDigest,
+            bytes: 0,
+          },
+          {
+            path: `${ARCHIVE_LOCK_FILENAME}/`,
+            kind: 'page',
+            url: 'https://example.com/lock-slash',
+            sha256: emptyDigest,
+            bytes: 0,
+          },
+          {
+            path: `C:${ARCHIVE_LOCK_FILENAME}`,
+            kind: 'page',
+            url: 'https://example.com/lock-drive',
+            sha256: emptyDigest,
+            bytes: 0,
+          },
+          {
+            path: 'content/C:guide.md',
+            kind: 'page',
+            url: 'https://example.com/nested-drive',
+            sha256: emptyDigest,
+            bytes: 0,
+          },
+          {
+            path: ARCHIVE_LOCK_FILENAME.toUpperCase(),
+            kind: 'page',
+            url: 'https://example.com/lock-upper',
+            sha256: emptyDigest,
+            bytes: 0,
+          },
+        ],
+      }),
+    );
+
+    const result = await finalize(root, makeRun({ pagesDownloaded: 0, pages: [], files: [] }));
+    expect(result.status).toBe('success');
+    expect(result.removed).toEqual([]);
+    await expect(access(lockPath)).resolves.toBeUndefined();
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'records and cleans up valid POSIX filenames containing colons',
+    async () => {
+      const root = await mkdtemp(path.join(tmpdir(), 'docsdown-manifest-colon-'));
+      temporaryDirectories.push(root);
+      const colonPage = path.join(root, 'content', 'guide:v2.md');
+      await mkdir(path.dirname(colonPage), { recursive: true });
+      await writeFile(colonPage, '# Guide v2\n');
+      await finalize(
+        root,
+        makeRun({
+          pagesDownloaded: 1,
+          files: [
+            describeArchiveFile(root, colonPage, {
+              kind: 'page',
+              url: 'https://github.com/acme/repo/blob/main/guide:v2.md',
+              content: '# Guide v2\n',
+            }),
+          ],
+        }),
+      );
+      const cleaned = await finalize(root, makeRun({ pagesDownloaded: 0, pages: [], files: [] }));
+      expect(cleaned.removed).toEqual(['content/guide:v2.md']);
+    },
+  );
 });

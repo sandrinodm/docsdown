@@ -1,5 +1,5 @@
 import { NodeServices } from '@effect/platform-node';
-import { Effect, Redacted } from 'effect';
+import { Effect, FileSystem, Layer, Redacted } from 'effect';
 import { link, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from 'vite-plus/test';
 
 import type { DocumentationDownloadOptions } from './providers.ts';
 
+import { ARCHIVE_LOCK_FILENAME } from './archive-lock.ts';
 import {
   archiveConfigFilename,
   discoverArchiveConfigs,
@@ -97,6 +98,137 @@ describe('archive update configuration', () => {
       'Invalid configuration',
     );
     await expect(run(discoverArchiveConfigs(path.join(root, 'missing')))).resolves.toEqual([]);
+  });
+
+  it('skips transient entries that vanish between readDirectory and lstat', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'docsdown-config-transient-'));
+    temporaryDirectories.push(root);
+    const archiveRoot = path.join(root, 'docs');
+    await mkdir(archiveRoot, { recursive: true });
+    const config = makeArchiveConfig(options, 'website');
+    await run(writeArchiveConfig(archiveRoot, config));
+
+    const transientLayer = Layer.effect(
+      FileSystem.FileSystem,
+      Effect.gen(function* () {
+        const base = yield* FileSystem.FileSystem;
+        return {
+          ...base,
+          readDirectory: (directory: string) =>
+            base
+              .readDirectory(directory)
+              .pipe(
+                Effect.map((entries) =>
+                  path.resolve(directory) === path.resolve(archiveRoot)
+                    ? [...entries, '.docsdown-transient.tmp']
+                    : entries,
+                ),
+              ),
+        };
+      }),
+    ).pipe(Layer.provide(NodeServices.layer));
+    const discovered = await discoverArchiveConfigs(root).pipe(
+      Effect.provide(transientLayer),
+      Effect.runPromise,
+    );
+    expect(discovered).toEqual([
+      { ok: true, path: path.join(archiveRoot, archiveConfigFilename), config },
+    ]);
+  });
+
+  it('skips generated trees of in-progress archives and does not treat a docsdown.json directory as a marker', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'docsdown-config-markers-'));
+    temporaryDirectories.push(root);
+    const config = makeArchiveConfig(options, 'website');
+
+    // In-progress initial download holds `.docsdown.lock` before root `docsdown.json` exists.
+    const inProgress = path.join(root, 'in-progress');
+    await mkdir(path.join(inProgress, 'content'), { recursive: true });
+    await writeFile(path.join(inProgress, ARCHIVE_LOCK_FILENAME), '');
+    await writeFile(
+      path.join(inProgress, 'content', archiveConfigFilename),
+      JSON.stringify(config),
+    );
+
+    // A collection child directory named `docsdown.json` must not hide sibling archives named `content`.
+    await mkdir(path.join(root, archiveConfigFilename), { recursive: true });
+    const contentArchive = path.join(root, 'content');
+    await mkdir(contentArchive, { recursive: true });
+    await run(writeArchiveConfig(contentArchive, config));
+
+    const discovered = await run(discoverArchiveConfigs(root));
+    expect(discovered).toEqual([
+      { ok: true, path: path.join(contentArchive, archiveConfigFilename), config },
+    ]);
+  });
+
+  it('closes the lock-to-config handoff window so discovery never descends into generated content', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'docsdown-config-handoff-'));
+    temporaryDirectories.push(root);
+    const config = makeArchiveConfig(options, 'website');
+
+    // Simulate the exact handoff: `readDirectory` saw `['content', '.docsdown.lock']`, then the
+    // writer published `docsdown.json` and removed `.docsdown.lock` before `lstat` ran.
+    const handoffArchive = path.join(root, 'handoff');
+    await mkdir(path.join(handoffArchive, 'content'), { recursive: true });
+    await writeFile(
+      path.join(handoffArchive, 'content', archiveConfigFilename),
+      JSON.stringify(config),
+    );
+    await run(writeArchiveConfig(handoffArchive, config));
+
+    const legacyHandoff = path.join(root, 'legacy-handoff');
+    await mkdir(path.join(legacyHandoff, 'content'), { recursive: true });
+    await writeFile(
+      path.join(legacyHandoff, 'content', archiveConfigFilename),
+      JSON.stringify(config),
+    );
+    await writeFile(path.join(legacyHandoff, legacyArchiveConfigFilename), JSON.stringify(config));
+
+    const lockHandoff = path.join(root, 'lock-handoff');
+    await mkdir(path.join(lockHandoff, 'content'), { recursive: true });
+    await writeFile(
+      path.join(lockHandoff, 'content', archiveConfigFilename),
+      JSON.stringify(config),
+    );
+    await writeFile(path.join(lockHandoff, ARCHIVE_LOCK_FILENAME), '');
+
+    const escapingMarker = path.join(root, 'escaping-marker');
+    const outside = await mkdtemp(path.join(tmpdir(), 'docsdown-config-outside-'));
+    temporaryDirectories.push(outside);
+    await mkdir(escapingMarker, { recursive: true });
+    await writeFile(path.join(outside, 'lock'), '');
+    await symlink(path.join(outside, 'lock'), path.join(escapingMarker, ARCHIVE_LOCK_FILENAME));
+
+    const handoffLayer = Layer.effect(
+      FileSystem.FileSystem,
+      Effect.gen(function* () {
+        const base = yield* FileSystem.FileSystem;
+        return {
+          ...base,
+          readDirectory: (directory: string) => {
+            const resolved = path.resolve(directory);
+            if (
+              resolved === path.resolve(handoffArchive) ||
+              resolved === path.resolve(legacyHandoff)
+            ) {
+              return Effect.succeed(['content', ARCHIVE_LOCK_FILENAME]);
+            }
+
+            if (resolved === path.resolve(lockHandoff)) {
+              return Effect.succeed(['content']);
+            }
+
+            return base.readDirectory(directory);
+          },
+        };
+      }),
+    ).pipe(Layer.provide(NodeServices.layer));
+    const discovered = await discoverArchiveConfigs(root).pipe(
+      Effect.provide(handoffLayer),
+      Effect.runPromise,
+    );
+    expect(discovered).toEqual([]);
   });
 
   it('does not overwrite a configuration target outside the archive through a hard link', async () => {
