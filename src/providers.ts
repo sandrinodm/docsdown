@@ -1,9 +1,13 @@
-import type { ArchiveRunSummary } from './archive-run.js';
-import { Effect, type Redacted } from 'effect';
-import { downloadSite } from './downloader.js';
-import { downloadGitHubRepository, githubProviderConfig } from './github.js';
-import { InvalidOptionsError, parseInput } from './errors.js';
-import { normalizeUrl } from './paths.js';
+import type { Redacted } from 'effect';
+
+import { Effect } from 'effect';
+
+import type { ArchiveRunSummary } from './archive-run.ts';
+
+import { downloadSite } from './downloader.ts';
+import { InvalidOptionsError, parseInput } from './errors.ts';
+import { downloadGitHubRepository, githubProviderConfig } from './github.ts';
+import { normalizeUrl } from './paths.ts';
 
 /**
  * Concrete documentation source adapters available to callers.
@@ -13,7 +17,11 @@ export type ProviderKind = 'website' | 'github';
 /**
  * Acquisition strategies recorded in page frontmatter and manifests.
  */
-export type DownloadStrategy = 'markdown-suffix' | 'markdown-content-negotiation' | 'html-conversion' | 'github-raw';
+export type DownloadStrategy =
+  | 'markdown-suffix'
+  | 'markdown-content-negotiation'
+  | 'html-conversion'
+  | 'github-raw';
 
 /**
  * CLI-selectable provider policy, including automatic URL-based detection.
@@ -80,9 +88,10 @@ export interface DocumentationDownloadOptions extends DownloadOptions {
   readonly provider: string;
 
   /**
-   * GitHub token used only for GitHub REST requests; redacted so it cannot leak through logs or error output.
+   * GitHub token used only for GitHub REST requests; redacted so it cannot leak through logs or
+   * error output.
    */
-  readonly githubToken?: Redacted.Redacted<string>;
+  readonly githubToken?: Redacted.Redacted;
 
   /**
    * Repository-relative paths selected for a GitHub download.
@@ -98,19 +107,25 @@ const validateDownloadOptions = (options: DownloadOptions): string | undefined =
     return '--concurrency must be an integer of at least 1';
   }
 
-  if (options.maxPages !== undefined && (!Number.isInteger(options.maxPages) || options.maxPages < 1)) {
+  if (
+    options.maxPages !== undefined &&
+    (!Number.isInteger(options.maxPages) || options.maxPages < 1)
+  ) {
     return '--max-pages must be an integer of at least 1';
   }
 
   if (!(options.maxMediaBytes > 0)) {
     return '--max-media-mb must be greater than 0';
   }
+
+  return undefined;
 };
 
 /**
  * Selects a provider explicitly or detects GitHub browser and raw-content URLs.
  *
- * Throws for unknown selections and malformed URLs; Effect callers lift it through {@link parseInput}.
+ * Throws for unknown selections and malformed URLs; Effect callers lift it through
+ * {@link parseInput}.
  */
 export const selectProvider = (url: string, selection: string): ProviderKind => {
   if (selection === 'website' || selection === 'github') {
@@ -122,20 +137,25 @@ export const selectProvider = (url: string, selection: string): ProviderKind => 
   }
 
   const hostname = normalizeUrl(url).hostname.toLowerCase();
-  return hostname === 'github.com' || hostname === 'raw.githubusercontent.com' ? 'github' : 'website';
+  return hostname === 'github.com' || hostname === 'raw.githubusercontent.com'
+    ? 'github'
+    : 'website';
 };
 
 /**
  * Downloads documentation through the selected adapter while keeping one stable caller interface.
  *
- * Every input problem is reported as an {@link InvalidOptionsError} before filesystem or network work starts.
+ * Every input problem is reported as an {@link InvalidOptionsError} before filesystem or network
+ * work starts.
  */
 export const downloadDocumentation = Effect.fn('downloadDocumentation')(function* (
-  options: DocumentationDownloadOptions
+  options: DocumentationDownloadOptions,
 ) {
   const provider = yield* parseInput(() => selectProvider(options.url, options.provider));
   if (provider !== 'github' && options.githubPaths && options.githubPaths.length > 0) {
-    return yield* new InvalidOptionsError({ message: '--include is only supported by the GitHub provider' });
+    return yield* new InvalidOptionsError({
+      message: '--include is only supported by the GitHub provider',
+    });
   }
 
   const validationError = validateDownloadOptions(options);
@@ -143,5 +163,7 @@ export const downloadDocumentation = Effect.fn('downloadDocumentation')(function
     return yield* new InvalidOptionsError({ message: validationError });
   }
 
-  return yield* provider === 'github' ? downloadGitHubRepository(options, githubProviderConfig) : downloadSite(options);
+  return yield* provider === 'github'
+    ? downloadGitHubRepository(options, githubProviderConfig)
+    : downloadSite(options);
 });

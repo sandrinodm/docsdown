@@ -7,7 +7,7 @@
 [![npm version](https://img.shields.io/npm/v/docsdown.svg)](https://www.npmjs.com/package/docsdown)
 [![CI](https://github.com/sandrinodm/docsdown/actions/workflows/ci.yml/badge.svg)](https://github.com/sandrinodm/docsdown/actions/workflows/ci.yml)
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Node.js](https://img.shields.io/badge/Node.js-%3E%3D24-339933?logo=nodedotjs&logoColor=white)](package.json)
+[![Node.js](https://img.shields.io/badge/Node.js-24.11%2B%20%7C%2026%2B-339933?logo=nodedotjs&logoColor=white)](package.json)
 
 Archive documentation websites and GitHub repositories as searchable, offline Markdown, including referenced images and videos.
 
@@ -87,7 +87,7 @@ Documentation is often optimized for browsers, not for local search, editor navi
 
 ## Installation
 
-`docsdown` requires Node.js 24 or newer. Run it without installing:
+`docsdown` requires Node.js 24.11+ or 26+. Run it without installing:
 
 ```bash
 pnpx docsdown <url> --output ./docs/library-name

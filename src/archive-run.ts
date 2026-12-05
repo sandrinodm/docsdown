@@ -1,10 +1,18 @@
-import { Data, Effect, Semaphore, Stream, type FileSystem } from 'effect';
-import * as HttpClient from 'effect/http/HttpClient';
+import type { FileSystem } from 'effect';
+import type * as HttpClient from 'effect/http/HttpClient';
+
+import { Data, Effect, Semaphore } from 'effect';
 import * as path from 'node:path';
-import { causeMessage, DownloadError } from './errors.js';
-import { describeArchiveFile, finalizeManifest, type ArchiveFile } from './manifest.js';
-import { makeOutputBoundary } from './output-boundary.js';
-import type { DownloadStrategy, ProviderKind } from './providers.js';
+
+import type { ArchiveMedia } from './archive-media.ts';
+import type { ArchiveFile } from './manifest.ts';
+import type { OutputBoundary } from './output-boundary.ts';
+import type { DownloadStrategy, ProviderKind } from './providers.ts';
+
+import { fetchMedia } from './archive-media.ts';
+import { causeMessage } from './errors.ts';
+import { describeArchiveFile, finalizeManifest } from './manifest.ts';
+import { makeOutputBoundary } from './output-boundary.ts';
 
 /**
  * Inputs that remain constant throughout one archive attempt.
@@ -132,53 +140,6 @@ export interface ArchiveIndex {
 }
 
 /**
- * One remote media resource to fetch beneath the archive root.
- */
-export interface ArchiveMedia {
-  /**
-   * Provider discovery order used to resolve destination collisions deterministically.
-   */
-  readonly order?: number;
-
-  /**
-   * Provider-supplied resource key used instead of the destination for duplicate suppression.
-   */
-  readonly dedupeKey?: string;
-
-  /**
-   * Remote media URL.
-   */
-  readonly url: string;
-
-  /**
-   * Transport URL when the provider reads the resource through a different origin.
-   *
-   * The canonical `url` remains the only value persisted in manifests and failures.
-   */
-  readonly requestUrl?: string;
-
-  /**
-   * Transport URL appended to HTTP status failures when required by provider diagnostics.
-   */
-  readonly httpErrorUrl?: string;
-
-  /**
-   * Absolute path selected beneath the archive root.
-   */
-  readonly destination: string;
-
-  /**
-   * Caller-supplied request headers, including provider authorization when required.
-   */
-  readonly headers?: Readonly<Record<string, string>>;
-
-  /**
-   * Provider-known size that can reject a request before transfer.
-   */
-  readonly knownBytes?: number;
-}
-
-/**
  * Recoverable provider or resource failure included in a partial manifest.
  */
 export interface ArchiveFailure {
@@ -200,18 +161,22 @@ export interface ArchiveRecorder {
   /**
    * Writes one normalized page unless its destination was already claimed.
    */
-  readonly writePage: (page: ArchivePage) => Effect.Effect<boolean, ArchiveRunError, FileSystem.FileSystem>;
+  readonly writePage: (
+    page: ArchivePage,
+  ) => Effect.Effect<boolean, ArchiveRunError, FileSystem.FileSystem>;
 
   /**
    * Writes one site-supplied discovery index unless its destination was already claimed.
    */
-  readonly writeIndex: (index: ArchiveIndex) => Effect.Effect<boolean, ArchiveRunError, FileSystem.FileSystem>;
+  readonly writeIndex: (
+    index: ArchiveIndex,
+  ) => Effect.Effect<boolean, ArchiveRunError, FileSystem.FileSystem>;
 
   /**
    * Queues one media resource unless its destination was already claimed.
    */
   readonly downloadMedia: (
-    media: ArchiveMedia
+    media: ArchiveMedia,
   ) => Effect.Effect<boolean, ArchiveRunError, FileSystem.FileSystem | HttpClient.HttpClient>;
 
   /**
@@ -323,63 +288,8 @@ const archiveRunError =
     });
 
 /**
- * Describes a media resource rejected by the per-file size limit.
- */
-const mediaTooLarge = (url: string, maxBytes: number): DownloadError =>
-  new DownloadError({ url, message: `Media exceeds ${maxBytes} byte limit` });
-
-/**
- * Collects a response body while enforcing a byte ceiling as chunks arrive.
- *
- * Stopping at the first chunk that crosses the limit bounds memory use even when a server omits or misreports
- * `content-length`, and interrupting the stream releases the underlying connection.
- */
-const readBoundedBody = <E>(url: string, body: Stream.Stream<Uint8Array, E>, maxBytes: number) =>
-  Effect.gen(function* () {
-    const chunks: Array<Uint8Array> = [];
-    let received = 0;
-    yield* Stream.runForEach(body, (chunk) => {
-      received += chunk.byteLength;
-      if (received > maxBytes) {
-        return Effect.fail(mediaTooLarge(url, maxBytes));
-      }
-
-      chunks.push(chunk);
-      return Effect.void;
-    });
-    return Buffer.concat(chunks, received);
-  });
-
-/**
- * Fetches one media resource and returns its bytes, enforcing the size limit before, during, and after transfer.
- *
- * The provider-known size rejects a file without any request; the declared `content-length` rejects it before the body
- * is read; the streamed byte count catches servers that omit or understate the length.
- */
-const fetchMedia = (media: ArchiveMedia, maxBytes: number) =>
-  Effect.gen(function* () {
-    if (media.knownBytes !== undefined && media.knownBytes > maxBytes) {
-      return yield* mediaTooLarge(media.url, maxBytes);
-    }
-
-    const response = yield* HttpClient.get(media.requestUrl ?? media.url, { headers: media.headers });
-    if (response.status < 200 || response.status >= 300) {
-      return yield* new DownloadError({
-        url: media.url,
-        message: `HTTP ${response.status}${media.httpErrorUrl ? ` for ${media.httpErrorUrl}` : ''}`,
-      });
-    }
-
-    const declaredBytes = Number(response.headers['content-length'] ?? '0');
-    if (declaredBytes > maxBytes) {
-      return yield* mediaTooLarge(media.url, maxBytes);
-    }
-
-    return yield* readBoundedBody(media.url, response.stream, maxBytes);
-  });
-
-/**
- * Position of a resource in the provider's discovery order, used to decide which resource owns a contested file.
+ * Position of a resource in the provider's discovery order, used to decide which resource owns a
+ * contested file.
  */
 interface ResourceRank {
   /**
@@ -396,212 +306,352 @@ interface ResourceRank {
 /**
  * Whether `incumbent` keeps a destination that `challenger` also wants.
  *
- * The later discovery order wins, with the later claim breaking ties, so the file on disk matches what a sequential run
- * would leave behind no matter which concurrent write finishes first.
+ * The later discovery order wins, with the later claim breaking ties, so the file on disk matches
+ * what a sequential run would leave behind no matter which concurrent write finishes first.
  */
 const outranks = (incumbent: ResourceRank, challenger: ResourceRank): boolean =>
   incumbent.order > challenger.order ||
   (incumbent.order === challenger.order && incumbent.sequence > challenger.sequence);
 
 /**
- * Runs provider acquisition while owning persistence, accounting, cleanup, and manifest finalization.
+ * A resource that won its claim: where it goes and how it ranks against rivals for that file.
+ */
+type ResourceClaim = ResourceRank & {
+  /**
+   * Validated absolute destination beneath the archive root.
+   */
+  readonly destination: string;
+};
+
+/**
+ * Everything one archive run accumulates while providers record resources, plus the claim
+ * bookkeeping that keeps concurrent providers deterministic.
+ */
+type ArchiveState = {
+  /**
+   * Inputs of this run.
+   */
+  readonly options: ArchiveRunOptions;
+
+  /**
+   * Absolute archive directory.
+   */
+  readonly rootDirectory: string;
+
+  /**
+   * Filesystem boundary every write goes through.
+   */
+  readonly outputBoundary: OutputBoundary;
+
+  /**
+   * Pages written so far, with their rank for ordering the manifest.
+   */
+  readonly pages: Array<{ readonly url: string; readonly title: string } & ResourceRank>;
+
+  /**
+   * The file that currently owns each archive-relative path, with its rank.
+   */
+  readonly files: Map<string, { readonly file: ArchiveFile } & ResourceRank>;
+
+  /**
+   * Recoverable failures in the order they happened.
+   */
+  readonly failures: Array<ArchiveFailure>;
+
+  /**
+   * Pages written per acquisition strategy.
+   */
+  readonly strategies: Record<string, number>;
+
+  /**
+   * Counters that grow as resources are claimed and written.
+   */
+  readonly counts: {
+    /**
+     * Media files written.
+     */
+    mediaDownloaded: number;
+
+    /**
+     * Discovery indexes written.
+     */
+    indexesDownloaded: number;
+
+    /**
+     * Next claim sequence number.
+     */
+    resourceSequence: number;
+  };
+
+  /**
+   * Provider keys and destinations already claimed.
+   */
+  readonly claimedResources: Set<string>;
+
+  /**
+   * One permit per destination, serializing ownership checks and writes.
+   */
+  readonly destinationSemaphores: Map<string, Semaphore.Semaphore>;
+
+  /**
+   * Limits concurrent media downloads to the run's concurrency.
+   */
+  readonly mediaSemaphore: Semaphore.Semaphore;
+};
+
+/**
+ * Runs provider acquisition while owning persistence, accounting, cleanup, and manifest
+ * finalization.
  */
 export const runArchive = Effect.fn('runArchive')(function* <E, R>(
   options: ArchiveRunOptions,
-  acquire: (archive: ArchiveRecorder) => Effect.Effect<ArchiveAcquisition, E, R>
+  acquire: (archive: ArchiveRecorder) => Effect.Effect<ArchiveAcquisition, E, R>,
 ) {
   const rootDirectory = path.resolve(options.outputDirectory);
   const outputBoundary = yield* makeOutputBoundary(rootDirectory).pipe(
-    Effect.mapError(archiveRunError('create archive root'))
+    Effect.mapError(archiveRunError('create archive root')),
   );
+  const state: ArchiveState = {
+    options,
+    rootDirectory,
+    outputBoundary,
+    pages: [],
+    files: new Map(),
+    failures: [],
+    strategies: Object.fromEntries((options.strategyKeys ?? []).map((strategy) => [strategy, 0])),
+    counts: { mediaDownloaded: 0, indexesDownloaded: 0, resourceSequence: 0 },
+    claimedResources: new Set(),
+    destinationSemaphores: new Map(),
+    mediaSemaphore: yield* Semaphore.make(options.concurrency),
+  };
+  const recorder: ArchiveRecorder = {
+    writePage: writePageWith(state),
+    writeIndex: writeIndexWith(state),
+    downloadMedia: downloadMediaWith(state),
+    recordFailure: recordFailureWith(state),
+  };
+  const acquisition = yield* acquire(recorder);
+  return yield* summarizeRun(state, acquisition);
+});
 
-  // What this run has produced, reported in the manifest and summary.
-  const pages: Array<{ readonly url: string; readonly title: string } & ResourceRank> = [];
-  const files = new Map<string, { readonly file: ArchiveFile } & ResourceRank>();
-  const failures: Array<ArchiveFailure> = [];
-  const strategies: Record<string, number> = Object.fromEntries(
-    (options.strategyKeys ?? []).map((strategy) => [strategy, 0])
-  );
-  let mediaDownloaded = 0;
-  let indexesDownloaded = 0;
+/**
+ * Returns the per-destination permit that serializes ownership checks and writes.
+ */
+const destinationSemaphore = (state: ArchiveState, destination: string): Semaphore.Semaphore => {
+  const existing = state.destinationSemaphores.get(destination);
+  if (existing) {
+    return existing;
+  }
 
-  // Claim bookkeeping that keeps concurrent providers deterministic.
-  const claimedResources = new Set<string>();
-  const destinationSemaphores = new Map<string, Semaphore.Semaphore>();
-  const mediaSemaphore = yield* Semaphore.make(options.concurrency);
-  let resourceSequence = 0;
+  const created = Semaphore.makeUnsafe(1);
+  state.destinationSemaphores.set(destination, created);
+  return created;
+};
 
-  /**
-   * Returns the per-destination permit that serializes ownership checks and writes.
-   */
-  const destinationSemaphore = (destination: string): Semaphore.Semaphore => {
-    const existing = destinationSemaphores.get(destination);
-    if (existing) {
-      return existing;
+/**
+ * Validates, deduplicates, and allocates deterministic ordering for one provider resource. Succeeds
+ * with `undefined` when the resource was already claimed.
+ *
+ * Validation intentionally precedes duplicate suppression so an invalid destination can never be
+ * hidden by a previously claimed provider key.
+ */
+const claimResource = (
+  state: ArchiveState,
+  candidate: string,
+  providerKey: string | undefined,
+  requestedOrder: number | undefined,
+) =>
+  Effect.gen(function* () {
+    const destination = yield* state.outputBoundary
+      .resolveFile(candidate)
+      .pipe(Effect.mapError(archiveRunError('validate destination')));
+    const dedupeKey =
+      providerKey === undefined ? `destination:${destination}` : `provider:${providerKey}`;
+    if (state.claimedResources.has(dedupeKey)) {
+      return undefined;
     }
 
-    const created = Semaphore.makeUnsafe(1);
-    destinationSemaphores.set(destination, created);
-    return created;
-  };
+    state.claimedResources.add(dedupeKey);
 
-  /**
-   * Validates, deduplicates, and allocates deterministic ordering for one provider resource.
-   *
-   * Validation intentionally precedes duplicate suppression so an invalid destination can never be hidden by a
-   * previously claimed provider key.
-   */
-  const claimResource = (candidate: string, providerKey: string | undefined, requestedOrder: number | undefined) =>
+    const sequence = state.counts.resourceSequence++;
+    return { destination, sequence, order: requestedOrder ?? sequence } satisfies ResourceClaim;
+  });
+
+/**
+ * Persists a candidate unless a higher-ranked resource already owns the destination.
+ */
+const writeOwnedFile = (
+  state: ArchiveState,
+  claim: ResourceClaim,
+  file: ArchiveFile,
+  content: string | Uint8Array,
+) =>
+  destinationSemaphore(state, claim.destination).withPermit(
     Effect.gen(function* () {
-      const destination = yield* outputBoundary
-        .resolveFile(candidate)
-        .pipe(Effect.mapError(archiveRunError('validate destination')));
-
-      const dedupeKey = providerKey === undefined ? `destination:${destination}` : `provider:${providerKey}`;
-      if (claimedResources.has(dedupeKey)) {
-        return undefined;
+      const existing = state.files.get(file.path);
+      if (existing && outranks(existing, claim)) {
+        return;
       }
 
-      claimedResources.add(dedupeKey);
+      yield* state.outputBoundary.writeFile(claim.destination, content);
+      state.files.set(file.path, { file, order: claim.order, sequence: claim.sequence });
+    }),
+  );
 
-      const sequence = resourceSequence++;
-      return { destination, sequence, order: requestedOrder ?? sequence };
+/**
+ * Claims and persists one normalized Markdown page.
+ */
+const writePageWith =
+  (state: ArchiveState): ArchiveRecorder['writePage'] =>
+  (page) =>
+    Effect.gen(function* () {
+      const claim = yield* claimResource(state, page.destination, page.dedupeKey, page.order);
+      if (!claim) {
+        return false;
+      }
+
+      const file = describeArchiveFile(state.rootDirectory, claim.destination, {
+        kind: 'page',
+        url: page.url,
+        content: page.content,
+      });
+      yield* writeOwnedFile(state, claim, file, page.content).pipe(
+        Effect.mapError(archiveRunError('write page')),
+      );
+
+      state.pages.push({
+        url: page.url,
+        title: page.title,
+        order: claim.order,
+        sequence: claim.sequence,
+      });
+      state.strategies[page.strategy] = (state.strategies[page.strategy] ?? 0) + 1;
+      return true;
     });
 
-  /**
-   * Persists a candidate unless a higher-ranked resource already owns the destination.
-   */
-  const writeOwnedFile = (destination: string, file: ArchiveFile, content: string | Uint8Array, rank: ResourceRank) =>
-    destinationSemaphore(destination).withPermit(
-      Effect.gen(function* () {
-        const existing = files.get(file.path);
-        if (existing && outranks(existing, rank)) {
-          return;
-        }
+/**
+ * Claims and persists one site-supplied discovery index without counting it as a documentation
+ * page.
+ */
+const writeIndexWith =
+  (state: ArchiveState): ArchiveRecorder['writeIndex'] =>
+  (index) =>
+    Effect.gen(function* () {
+      const claim = yield* claimResource(state, index.destination, index.dedupeKey, index.order);
+      if (!claim) {
+        return false;
+      }
 
-        yield* outputBoundary.writeFile(destination, content);
-        files.set(file.path, { file, ...rank });
-      })
-    );
+      const file = describeArchiveFile(state.rootDirectory, claim.destination, {
+        kind: 'index',
+        url: index.url,
+        content: index.content,
+      });
+      yield* writeOwnedFile(state, claim, file, index.content).pipe(
+        Effect.mapError(archiveRunError('write index')),
+      );
 
-  const recorder: ArchiveRecorder = {
-    /**
-     * Claims and persists one normalized Markdown page.
-     */
-    writePage: (page) =>
-      Effect.gen(function* () {
-        const claim = yield* claimResource(page.destination, page.dedupeKey, page.order);
-        if (!claim) {
-          return false;
-        }
+      state.counts.indexesDownloaded += 1;
+      return true;
+    });
 
-        const file = describeArchiveFile(rootDirectory, claim.destination, 'page', page.url, page.content);
-        yield* writeOwnedFile(claim.destination, file, page.content, claim).pipe(
-          Effect.mapError(archiveRunError('write page'))
-        );
+/**
+ * Claims and downloads one media request under the run concurrency limit.
+ *
+ * Media failures are recorded and reported but never abort the run; the page that referenced the
+ * media still succeeds and keeps its remote link.
+ */
+const downloadMediaWith =
+  (state: ArchiveState): ArchiveRecorder['downloadMedia'] =>
+  (media) =>
+    Effect.gen(function* () {
+      const claim = yield* claimResource(state, media.destination, media.dedupeKey, media.order);
+      if (!claim) {
+        return false;
+      }
 
-        pages.push({ url: page.url, title: page.title, order: claim.order, sequence: claim.sequence });
-        strategies[page.strategy] = (strategies[page.strategy] ?? 0) + 1;
-        return true;
-      }),
+      return yield* state.mediaSemaphore
+        .withPermit(writeMedia(state, media, claim))
+        .pipe(Effect.catch((error) => recordMediaFailure(state, media, error)));
+    });
 
-    /**
-     * Claims and persists one site-supplied discovery index without counting it as a documentation page.
-     */
-    writeIndex: (index) =>
-      Effect.gen(function* () {
-        const claim = yield* claimResource(index.destination, index.dedupeKey, index.order);
-        if (!claim) {
-          return false;
-        }
+/**
+ * Fetches one claimed media resource and writes it to its destination.
+ */
+const writeMedia = (state: ArchiveState, media: ArchiveMedia, claim: ResourceClaim) =>
+  Effect.gen(function* () {
+    const content = yield* fetchMedia(media, state.options.maxMediaBytes);
+    const file = describeArchiveFile(state.rootDirectory, claim.destination, {
+      kind: 'media',
+      url: media.url,
+      content,
+    });
+    yield* writeOwnedFile(state, claim, file, content);
+    state.counts.mediaDownloaded += 1;
+    return true;
+  });
 
-        const file = describeArchiveFile(rootDirectory, claim.destination, 'index', index.url, index.content);
-        yield* writeOwnedFile(claim.destination, file, index.content, claim).pipe(
-          Effect.mapError(archiveRunError('write index'))
-        );
+/**
+ * Records a media download failure, tells the run's observer about it and reports the media as not
+ * written.
+ */
+const recordMediaFailure = (state: ArchiveState, media: ArchiveMedia, error: unknown) =>
+  Effect.gen(function* () {
+    const failure = { url: media.url, message: causeMessage(error) };
+    state.failures.push(failure);
+    if (state.options.onMediaFailure) {
+      yield* state.options.onMediaFailure(failure);
+    }
 
-        indexesDownloaded += 1;
-        return true;
-      }),
+    return false;
+  });
 
-    /**
-     * Claims and downloads one media request under the run concurrency limit.
-     *
-     * Media failures are recorded and reported but never abort the run; the page that referenced the media still
-     * succeeds and keeps its remote link.
-     */
-    downloadMedia: (media) =>
-      Effect.gen(function* () {
-        const claim = yield* claimResource(media.destination, media.dedupeKey, media.order);
-        if (!claim) {
-          return false;
-        }
+/**
+ * Adds one provider-reported failure to the ordered run ledger.
+ */
+const recordFailureWith =
+  (state: ArchiveState): ArchiveRecorder['recordFailure'] =>
+  (failure) =>
+    Effect.sync(() => {
+      state.failures.push(failure);
+    });
 
-        const download = Effect.gen(function* () {
-          const content = yield* fetchMedia(media, options.maxMediaBytes);
-          const file = describeArchiveFile(rootDirectory, claim.destination, 'media', media.url, content);
-          yield* writeOwnedFile(claim.destination, file, content, claim);
-          mediaDownloaded += 1;
-          return true;
-        });
-
-        return yield* mediaSemaphore.withPermit(download).pipe(
-          Effect.catch((error) =>
-            Effect.gen(function* () {
-              const failure = { url: media.url, message: causeMessage(error) };
-              failures.push(failure);
-              if (options.onMediaFailure) {
-                yield* options.onMediaFailure(failure);
-              }
-
-              return false;
-            })
-          )
-        );
-      }),
-
-    /**
-     * Adds one provider-reported failure to the ordered run ledger.
-     */
-    recordFailure: (failure) =>
-      Effect.sync(() => {
-        failures.push(failure);
-      }),
-  };
-
-  const acquisition = yield* acquire(recorder);
-
-  const orderedPages = [...pages]
-    .sort((left, right) => left.order - right.order || left.sequence - right.sequence)
-    .map(({ url, title }) => ({ url, title }));
-
-  const manifest = yield* finalizeManifest(rootDirectory, {
-    provider: options.provider,
-    source: options.source,
-    scopePath: options.scopePath,
-    scopePaths: options.scopePaths,
-    pagesDownloaded: orderedPages.length,
-    mediaDownloaded,
-    indexesDownloaded,
-    pages: orderedPages,
-    strategies,
-    failures,
-    files: [...files.values()].map(({ file }) => file),
-    truncated: acquisition.truncated,
-    cleanupEnabled: options.cleanupEnabled,
-  }).pipe(Effect.mapError(archiveRunError('finalize manifest')));
-
-  return {
-    provider: options.provider,
-    rootDirectory,
-    pagesDownloaded: orderedPages.length,
-    mediaDownloaded,
-    indexesDownloaded,
-    filesRemoved: manifest.removed.length,
-    filesPreserved: manifest.preserved.length,
-    cleanupFailures: manifest.cleanupFailures.length,
-    truncated: acquisition.truncated,
-    pages: orderedPages,
-    failures,
-  } satisfies ArchiveRunSummary;
-});
+/**
+ * Orders the written pages, finalizes the manifest and builds the run summary.
+ */
+const summarizeRun = (state: ArchiveState, acquisition: ArchiveAcquisition) =>
+  Effect.gen(function* () {
+    const { options, rootDirectory, failures } = state;
+    const { mediaDownloaded, indexesDownloaded } = state.counts;
+    const orderedPages = state.pages
+      .toSorted((left, right) => left.order - right.order || left.sequence - right.sequence)
+      .map(({ url, title }) => ({ url, title }));
+    const manifest = yield* finalizeManifest(rootDirectory, {
+      provider: options.provider,
+      source: options.source,
+      scopePath: options.scopePath,
+      scopePaths: options.scopePaths,
+      pagesDownloaded: orderedPages.length,
+      mediaDownloaded,
+      indexesDownloaded,
+      pages: orderedPages,
+      strategies: state.strategies,
+      failures,
+      files: [...state.files.values()].map(({ file }) => file),
+      truncated: acquisition.truncated,
+      cleanupEnabled: options.cleanupEnabled,
+    }).pipe(Effect.mapError(archiveRunError('finalize manifest')));
+    return {
+      provider: options.provider,
+      rootDirectory,
+      pagesDownloaded: orderedPages.length,
+      mediaDownloaded,
+      indexesDownloaded,
+      filesRemoved: manifest.removed.length,
+      filesPreserved: manifest.preserved.length,
+      cleanupFailures: manifest.cleanupFailures.length,
+      truncated: acquisition.truncated,
+      pages: orderedPages,
+      failures,
+    } satisfies ArchiveRunSummary;
+  });

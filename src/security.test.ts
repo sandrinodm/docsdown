@@ -1,15 +1,23 @@
+import type { RequestListener } from 'node:http';
+
 import { NodeHttpClient, NodeServices } from '@effect/platform-node';
 import { Effect, Exit, Layer } from 'effect';
 import { createHash } from 'node:crypto';
 import { access, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises';
-import { createServer, type RequestListener } from 'node:http';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vite-plus/test';
-import { archiveConfigFilename, discoverArchiveConfigs, makeArchiveConfig, writeArchiveConfig } from './config.js';
-import { downloadSite } from './downloader.js';
-import { downloadGitHubRepository } from './github.js';
-import { finalizeManifest } from './manifest.js';
+
+import {
+  archiveConfigFilename,
+  discoverArchiveConfigs,
+  makeArchiveConfig,
+  writeArchiveConfig,
+} from './config.ts';
+import { downloadSite } from './downloader.ts';
+import { downloadGitHubRepository } from './github.ts';
+import { finalizeManifest } from './manifest.ts';
 
 const TestLayer = Layer.mergeAll(NodeServices.layer, NodeHttpClient.layerFetch);
 
@@ -19,12 +27,16 @@ const TestLayer = Layer.mergeAll(NodeServices.layer, NodeHttpClient.layerFetch);
 const sandboxes: Array<string> = [];
 
 afterEach(async () => {
-  await Promise.all(sandboxes.splice(0).map((directory) => rm(directory, { recursive: true, force: true })));
+  await Promise.all(
+    sandboxes.splice(0).map((directory) => rm(directory, { recursive: true, force: true })),
+  );
 });
 
 const listen = async (handler: RequestListener) => {
   const server = createServer(handler);
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  await new Promise<void>((resolve) => {
+    server.listen(0, '127.0.0.1', resolve);
+  });
   const address = server.address();
   if (!address || typeof address === 'string') {
     throw new Error('Missing test server address');
@@ -34,7 +46,9 @@ const listen = async (handler: RequestListener) => {
     origin: `http://127.0.0.1:${address.port}`,
     close: async () => {
       server.closeAllConnections();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      });
     },
   };
 };
@@ -66,8 +80,8 @@ const listFiles = async (directory: string): Promise<Array<string>> => {
 };
 
 /**
- * Path payloads that try to leave the archive through literal, encoded, double-encoded, Unicode, backslash, and
- * symlinked segments.
+ * Path payloads that try to leave the archive through literal, encoded, double-encoded, Unicode,
+ * backslash, and symlinked segments.
  */
 const traversalPaths = [
   '/docs/../../escape-literal',
@@ -113,7 +127,7 @@ describe('archive filesystem boundary against hostile sources', () => {
         url: `${server.origin}/docs`,
         outputDirectory: archive,
         concurrency: 4,
-        maxMediaBytes: 1_000,
+        maxMediaBytes: 1000,
         singlePage: false,
         keepStale: false,
         verbose: false,
@@ -130,12 +144,14 @@ describe('archive filesystem boundary against hostile sources', () => {
     expect(await listFiles(archive)).toContain(path.join('content', 'docs.md'));
   });
 
-  it('keeps every GitHub page and media file inside the archive', async () => {
+  // With every test file running in parallel, a request to the local server occasionally stalls
+  // for about 10 seconds before it completes, so this test gets headroom past the 5-second default.
+  it('keeps every GitHub page and media file inside the archive', { timeout: 30_000 }, async () => {
     const hostileEntries = [
       '../escape-parent.md',
       'docs/../../escape-nested.md',
       '/escape-absolute.md',
-      'docs\\..\\..\\escape-backslash.md',
+      String.raw`docs\..\..\escape-backslash.md`,
       'redirected/escape-through-symlink.md',
     ];
     const repositoryImages = [
@@ -155,14 +171,16 @@ describe('archive filesystem boundary against hostile sources', () => {
               { path: 'docs/guide.md', type: 'blob', size: 10 },
               ...hostileEntries.map((entry) => ({ path: entry, type: 'blob' })),
             ],
-          })
+          }),
         );
         return;
       }
 
       if (url.endsWith('.md')) {
         response.writeHead(200, { 'content-type': 'text/markdown' });
-        response.end(`# Guide\n\n${repositoryImages.map((image) => `![image](${image})`).join('\n')}\n`);
+        response.end(
+          `# Guide\n\n${repositoryImages.map((image) => `![image](${image})`).join('\n')}\n`,
+        );
         return;
       }
 
@@ -177,12 +195,16 @@ describe('archive filesystem boundary against hostile sources', () => {
           url: 'https://github.com/acme/docs/tree/main',
           outputDirectory: archive,
           concurrency: 4,
-          maxMediaBytes: 1_000,
+          maxMediaBytes: 1000,
           singlePage: false,
           keepStale: false,
           verbose: false,
         },
-        { apiBaseUrl: server.origin, webBaseUrl: 'https://github.com', rawBaseUrl: `${server.origin}/raw` }
+        {
+          apiBaseUrl: server.origin,
+          webBaseUrl: 'https://github.com',
+          rawBaseUrl: `${server.origin}/raw`,
+        },
       ).pipe(Effect.provide(TestLayer), Effect.runPromise);
     } finally {
       await server.close();
@@ -214,12 +236,11 @@ describe('archive filesystem boundary against hostile sources', () => {
       response.writeHead(404).end('missing');
     });
     const { archive } = await makeSandbox();
-
     const exit = await downloadSite({
       url: `${server.origin}/docs`,
       outputDirectory: archive,
       concurrency: 1,
-      maxMediaBytes: 1_000,
+      maxMediaBytes: 1000,
       singlePage: false,
       keepStale: false,
       verbose: false,
@@ -263,7 +284,7 @@ describe('archive filesystem boundary against hostile sources', () => {
       url: `${server.origin}/docs`,
       outputDirectory: archive,
       concurrency: 1,
-      maxMediaBytes: 1_000,
+      maxMediaBytes: 1000,
       singlePage: false,
       keepStale: false,
       verbose: false,
@@ -274,7 +295,7 @@ describe('archive filesystem boundary against hostile sources', () => {
       await downloadSite(options).pipe(
         Effect.andThen(writeArchiveConfig(archive, makeArchiveConfig(options, 'website'))),
         Effect.provide(TestLayer),
-        Effect.runPromise
+        Effect.runPromise,
       );
     } finally {
       await server.close();
@@ -283,8 +304,13 @@ describe('archive filesystem boundary against hostile sources', () => {
     const media = (await listFiles(archive)).filter((file) => file.startsWith(`media${path.sep}`));
     expect(media.some((file) => file.endsWith(archiveConfigFilename))).toBe(true);
 
-    const discovered = await discoverArchiveConfigs(sandbox).pipe(Effect.provide(TestLayer), Effect.runPromise);
-    expect(discovered.map((entry) => entry.path)).toEqual([path.join(archive, archiveConfigFilename)]);
+    const discovered = await discoverArchiveConfigs(sandbox).pipe(
+      Effect.provide(TestLayer),
+      Effect.runPromise,
+    );
+    expect(discovered.map((entry) => entry.path)).toEqual([
+      path.join(archive, archiveConfigFilename),
+    ]);
   });
 
   it('never deletes bookkeeping files listed as owned by a tampered manifest', async () => {
@@ -295,8 +321,16 @@ describe('archive filesystem boundary against hostile sources', () => {
     await writeFile(
       path.join(archive, 'manifest.json'),
       JSON.stringify({
-        ownedFiles: [{ path: archiveConfigFilename, kind: 'page', url: 'https://example.com', sha256, bytes: 3 }],
-      })
+        ownedFiles: [
+          {
+            path: archiveConfigFilename,
+            kind: 'page',
+            url: 'https://example.com',
+            sha256,
+            bytes: 3,
+          },
+        ],
+      }),
     );
 
     const result = await finalizeManifest(archive, {
@@ -314,7 +348,6 @@ describe('archive filesystem boundary against hostile sources', () => {
       truncated: false,
       cleanupEnabled: true,
     }).pipe(Effect.provide(TestLayer), Effect.runPromise);
-
     expect(result.removed).toEqual([]);
     await access(path.join(archive, archiveConfigFilename));
   });

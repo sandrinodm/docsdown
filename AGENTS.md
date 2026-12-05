@@ -4,7 +4,9 @@ docsdown is a Node.js CLI that archives a documentation website subtree or GitHu
 
 ## Validation
 
-Run `npm run check`, `npm run test:coverage`, and `npm run build` before committing. Vite+ (`vp`) owns formatting, linting, tests, and builds; its Oxfmt, Oxlint, Vitest, and tsdown settings live in `vite.config.ts`. Do not introduce Biome, ESLint, Prettier, or standalone tool configuration alongside it.
+Run `pnpm check` and `pnpm test:coverage` (coverage must stay at 100%) before committing. When package contents, metadata or CLI output change, also run `pnpm pack --out /tmp/docsdown.tgz && pnpm test:package /tmp/docsdown.tgz`.
+
+Vite+ (`vp`) owns formatting, linting, tests and builds; `pnpm check` runs it through `effect-tsgo` with the [`@yieldkit/oxlint-config`](https://github.com/yieldkit/oxlint-config) Effect preset, configured in `vite.config.ts`. Fix lint findings in the code; add a per-file override only when a rule does not fit, with a comment explaining why. Do not introduce Biome, ESLint, Prettier or standalone tool configuration alongside it.
 
 ## Commits
 

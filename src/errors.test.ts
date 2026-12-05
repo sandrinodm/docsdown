@@ -1,6 +1,7 @@
 import { Effect } from 'effect';
 import { describe, expect, it } from 'vite-plus/test';
-import { causeMessage, parseInput } from './errors.js';
+
+import { causeMessage, parseInput } from './errors.ts';
 
 describe('typed input errors', () => {
   it('returns successfully parsed values unchanged', async () => {
@@ -8,7 +9,10 @@ describe('typed input errors', () => {
   });
 
   it('lifts thrown parser failures into InvalidOptionsError', async () => {
-    const error = await parseInput(() => new URL('http://[invalid')).pipe(Effect.flip, Effect.runPromise);
+    const error = await parseInput(() => new URL('http://[invalid')).pipe(
+      Effect.flip,
+      Effect.runPromise,
+    );
     expect(error).toMatchObject({ _tag: 'InvalidOptionsError', message: 'Invalid URL' });
   });
 

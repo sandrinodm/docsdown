@@ -1,3 +1,4 @@
+import { Schema } from 'effect';
 import { readFileSync } from 'node:fs';
 
 /**
@@ -5,19 +6,21 @@ import { readFileSync } from 'node:fs';
  *
  * Keeping this shape narrow prevents application code from depending on unrelated package fields.
  */
-interface PackageMetadata {
-  /**
-   * Version surfaced by the CLI and HTTP user agent.
-   */
-  readonly version: string;
-}
+const PackageMetadata = Schema.fromJsonString(
+  Schema.Struct({
+    /**
+     * Version surfaced by the CLI and HTTP user agent.
+     */
+    version: Schema.String,
+  }),
+);
 
 /**
  * Runtime package metadata loaded relative to both the source and compiled entry points.
  */
-const packageMetadata = JSON.parse(
-  readFileSync(new URL('../package.json', import.meta.url), 'utf8')
-) as PackageMetadata;
+const packageMetadata = Schema.decodeSync(PackageMetadata)(
+  readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
+);
 
 /**
  * Version declared by the package being executed.

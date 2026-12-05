@@ -4,49 +4,40 @@ Thanks for helping improve docsdown.
 
 ## Setup
 
-Use Node.js 24.15 or newer and the npm version declared in `package.json`.
+Use Node.js 24.11+ or 26+ and the pnpm version declared in `package.json` (`devEngines`).
 
 ```bash
-npm install --global npm@12.2.0
-npm install
-npm run check
-npm test
-npm run test:coverage
-npm run build
+pnpm install
+pnpm check
+pnpm test
 ```
 
-Run `npm pack --dry-run` before changing package metadata or published files. Run the CLI from source with `npm run dev -- <url>`.
+`pnpm check` formats, lints and type-checks through `effect-tsgo`, which adds Effect's type-aware rules to `vp check`. The lint preset is [`@yieldkit/oxlint-config`](https://github.com/yieldkit/oxlint-config). Run the CLI from source with `pnpm dev <url> --output <directory>`.
 
-The `allowScripts` policy in `package.json` permits the esbuild and fsevents install scripts required by development
-tooling. npm 12 blocks unapproved dependency install scripts by default.
+## Layout
 
-## Quality standards
+- `src/cli.ts`: the `docsdown` command, its flags and the production layers. It is the only entrypoint.
+- `src/<module>.ts`: one concern per file, with `<module>.test.ts` next to it.
+- `docs/internals.md`: the manifest format, cleanup rules and filesystem guarantees.
+- `skills/use-local-docs/`: the agent skill described in the README. It is not part of the npm package.
 
-- Keep changes focused and add tests for behavior changes.
-- Place each `*.test.ts` beside the module it exercises.
-- Vite+ (`vp`) runs formatting (Oxfmt), type-aware linting (Oxlint), tests (Vitest), and the package build (tsdown). Configure them in `vite.config.ts`.
-- Do not hand-format around `vp fmt`. TypeScript strict mode runs as a separate correctness check.
-- Document exported declarations and meaningful internal helpers with concise multiline JSDoc. Describe behavior and invariants rather than repeating TypeScript types.
-- Keep network tests deterministic. Use a local server or explicit fixtures instead of depending on a public website.
-- Do not commit downloaded documentation, coverage output, build output, or package tarballs.
+## Changing archive behaviour
 
-Before opening a pull request, run:
+`docs/internals.md` is the contract for what docsdown writes and removes. Remote documentation, repository paths, links and manifest records are untrusted: every change that writes, moves or deletes files needs a test that keeps the output inside the `--output` directory. Keep network tests deterministic with a local server or explicit fixtures instead of a public website, and keep test coverage at 100% (`pnpm test:coverage`).
+
+## Before opening a pull request
 
 ```bash
-npm run check
-npm run test:coverage
-npm run build
-npm pack --dry-run
+pnpm check
+pnpm test:coverage
+pnpm pack --out /tmp/docsdown.tgz
+pnpm test:package /tmp/docsdown.tgz
 ```
+
+`test:package` installs the packed tarball into a temporary project, runs the installed `docsdown` bin with `--version` and `--help`, and archives a page from a local server through it.
 
 ## Commits and releases
 
-Use [Conventional Commits](https://www.conventionalcommits.org/) with a concise, imperative subject:
+Use [Conventional Commits](https://www.conventionalcommits.org/) (`feat`, `fix`, `docs`, `test`, `refactor`, `perf`, `build`, `ci`, `chore`).
 
-```text
-<type>[optional scope]: <description>
-```
-
-Common types are `feat`, `fix`, `docs`, `test`, `refactor`, `perf`, `build`, `ci`, and `chore`.
-
-Maintainers create releases through the GitHub Actions release workflow. It updates the npm version, creates a `v<version>` tag and GitHub release, then dispatches the npm trusted-publishing workflow from that exact tag.
+To release, bump `version` in `package.json` on `main`, wait for CI to pass, then publish a GitHub release tagged `v<version>`. The publish workflow checks the tag matches `package.json` and CI passed for that commit, then publishes to npm with trusted publishing and provenance.

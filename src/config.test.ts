@@ -4,6 +4,9 @@ import { link, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vite-plus/test';
+
+import type { DocumentationDownloadOptions } from './providers.ts';
+
 import {
   archiveConfigFilename,
   discoverArchiveConfigs,
@@ -11,13 +14,16 @@ import {
   makeArchiveConfig,
   readArchiveConfig,
   writeArchiveConfig,
-} from './config.js';
-import type { DocumentationDownloadOptions } from './providers.js';
+} from './config.ts';
 
 const temporaryDirectories: Array<string> = [];
 
 afterEach(async () => {
-  await Promise.all(temporaryDirectories.splice(0).map((directory) => rm(directory, { recursive: true, force: true })));
+  await Promise.all(
+    temporaryDirectories
+      .splice(0)
+      .map((directory) => rm(directory, { recursive: true, force: true })),
+  );
 });
 
 const options: DocumentationDownloadOptions = {
@@ -33,7 +39,7 @@ const options: DocumentationDownloadOptions = {
   githubToken: Redacted.make('must-not-be-stored'),
 };
 
-const run = <A>(effect: Effect.Effect<A, unknown, NodeServices.NodeServices>) =>
+const run = <A, E>(effect: Effect.Effect<A, E, NodeServices.NodeServices>) =>
   effect.pipe(Effect.provide(NodeServices.layer), Effect.runPromise);
 
 describe('archive update configuration', () => {
@@ -43,16 +49,20 @@ describe('archive update configuration', () => {
     const archiveRoot = path.join(root, 'github.com', 'acme', 'docs');
     await mkdir(archiveRoot, { recursive: true });
     const config = makeArchiveConfig(options, 'github');
-
     expect(config.options.githubPaths).toEqual([]);
     await run(writeArchiveConfig(archiveRoot, config));
     const configPath = path.join(archiveRoot, archiveConfigFilename);
     const serialized = await readFile(configPath, 'utf8');
     expect(serialized).not.toContain('must-not-be-stored');
     await expect(run(readArchiveConfig(configPath))).resolves.toEqual(config);
-    await expect(run(discoverArchiveConfigs(root))).resolves.toEqual([{ ok: true, path: configPath, config }]);
+    await expect(run(discoverArchiveConfigs(root))).resolves.toEqual([
+      { ok: true, path: configPath, config },
+    ]);
 
-    const selected = makeArchiveConfig({ ...options, githubPaths: ['docs', 'reference'] }, 'github');
+    const selected = makeArchiveConfig(
+      { ...options, githubPaths: ['docs', 'reference'] },
+      'github',
+    );
     expect(selected.options.githubPaths).toEqual(['docs', 'reference']);
 
     const { maxPages: _maxPages, ...unlimitedOptions } = options;
@@ -74,15 +84,18 @@ describe('archive update configuration', () => {
     const validConfig = makeArchiveConfig(options, 'website');
     await writeFile(
       invalidLimit,
-      JSON.stringify({ ...validConfig, options: { ...validConfig.options, concurrency: 0 } })
+      JSON.stringify({ ...validConfig, options: { ...validConfig.options, concurrency: 0 } }),
     );
 
     const discovered = await run(discoverArchiveConfigs(root));
-
     expect(discovered).toHaveLength(3);
     expect(discovered.every((entry) => !entry.ok)).toBe(true);
-    expect(discovered.map((entry) => (entry.ok ? '' : entry.message)).join('\n')).toContain('Invalid JSON');
-    expect(discovered.map((entry) => (entry.ok ? '' : entry.message)).join('\n')).toContain('Invalid configuration');
+    expect(discovered.map((entry) => (entry.ok ? '' : entry.message)).join('\n')).toContain(
+      'Invalid JSON',
+    );
+    expect(discovered.map((entry) => (entry.ok ? '' : entry.message)).join('\n')).toContain(
+      'Invalid configuration',
+    );
     await expect(run(discoverArchiveConfigs(path.join(root, 'missing')))).resolves.toEqual([]);
   });
 
@@ -95,11 +108,13 @@ describe('archive update configuration', () => {
     await writeFile(outsideConfig, 'outside sentinel');
     await link(outsideConfig, path.join(archiveRoot, archiveConfigFilename));
 
-    await expect(run(writeArchiveConfig(archiveRoot, makeArchiveConfig(options, 'github')))).resolves.toBeUndefined();
+    await expect(
+      run(writeArchiveConfig(archiveRoot, makeArchiveConfig(options, 'github'))),
+    ).resolves.toBeUndefined();
     await expect(readFile(outsideConfig, 'utf8')).resolves.toBe('outside sentinel');
-    await expect(readFile(path.join(archiveRoot, archiveConfigFilename), 'utf8')).resolves.toContain(
-      '"schemaVersion": 1'
-    );
+    await expect(
+      readFile(path.join(archiveRoot, archiveConfigFilename), 'utf8'),
+    ).resolves.toContain('"schemaVersion": 1');
   });
 
   it('does not discover an update configuration through a directory symlink outside the search root', async () => {
@@ -111,12 +126,11 @@ describe('archive update configuration', () => {
     await mkdir(outsideArchive);
     await writeFile(
       path.join(outsideArchive, archiveConfigFilename),
-      JSON.stringify(makeArchiveConfig(options, 'github'))
+      JSON.stringify(makeArchiveConfig(options, 'github')),
     );
     await symlink(outsideArchive, path.join(searchRoot, 'linked'), 'junction');
 
     const discovered = await run(discoverArchiveConfigs(searchRoot));
-
     expect(discovered.filter((entry) => entry.ok)).toEqual([]);
   });
 

@@ -1,19 +1,27 @@
+import type { RequestListener } from 'node:http';
+
 import { NodeHttpClient, NodeServices } from '@effect/platform-node';
 import { Effect, Layer, Redacted } from 'effect';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { createServer, type RequestListener } from 'node:http';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vite-plus/test';
-import { archiveConfigFilename, makeArchiveConfig, writeArchiveConfig } from './config.js';
-import type { DocumentationDownloadOptions } from './providers.js';
-import { downloadAndConfigure, updateDocumentationArchives } from './update.js';
+
+import type { DocumentationDownloadOptions } from './providers.ts';
+
+import { archiveConfigFilename, makeArchiveConfig, writeArchiveConfig } from './config.ts';
+import { downloadAndConfigure, updateDocumentationArchives } from './update.ts';
 
 const TestLayer = Layer.mergeAll(NodeServices.layer, NodeHttpClient.layerFetch);
 const temporaryDirectories: Array<string> = [];
 
 afterEach(async () => {
-  await Promise.all(temporaryDirectories.splice(0).map((directory) => rm(directory, { recursive: true, force: true })));
+  await Promise.all(
+    temporaryDirectories
+      .splice(0)
+      .map((directory) => rm(directory, { recursive: true, force: true })),
+  );
 });
 
 const listen = async (handler: RequestListener) => {
@@ -34,7 +42,9 @@ const listen = async (handler: RequestListener) => {
     origin: `http://127.0.0.1:${address.port}`,
     close: async () => {
       server.closeAllConnections();
-      await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
+      await new Promise<void>((resolve, reject) => {
+        server.close((error) => (error ? reject(error) : resolve()));
+      });
     },
   };
 };
@@ -73,14 +83,20 @@ describe('managed archive updates', () => {
       provider: 'website',
     };
     try {
-      const initial = await downloadAndConfigure(downloadOptions).pipe(Effect.provide(TestLayer), Effect.runPromise);
+      const initial = await downloadAndConfigure(downloadOptions).pipe(
+        Effect.provide(TestLayer),
+        Effect.runPromise,
+      );
       expect(initial.rootDirectory).toBe(path.resolve(outputDirectory));
-      const storedConfig = await readFile(path.join(initial.rootDirectory, archiveConfigFilename), 'utf8');
+      const storedConfig = await readFile(
+        path.join(initial.rootDirectory, archiveConfigFilename),
+        'utf8',
+      );
       expect(storedConfig).toContain(`"source": "${server.origin}/docs"`);
 
       const firstUpdate = await updateDocumentationArchives({ outputDirectory }).pipe(
         Effect.provide(TestLayer),
-        Effect.runPromise
+        Effect.runPromise,
       );
       expect(firstUpdate).toEqual({ configsFound: 1, archivesUpdated: 1, failures: [] });
 
@@ -88,7 +104,7 @@ describe('managed archive updates', () => {
       await mkdir(failedRoot);
       await writeArchiveConfig(
         failedRoot,
-        makeArchiveConfig({ ...downloadOptions, url: `${server.origin}/unavailable` }, 'website')
+        makeArchiveConfig({ ...downloadOptions, url: `${server.origin}/unavailable` }, 'website'),
       ).pipe(Effect.provide(TestLayer), Effect.runPromise);
       const invalidRoot = path.join(outputDirectory, 'invalid');
       await mkdir(invalidRoot);
@@ -98,14 +114,14 @@ describe('managed archive updates', () => {
       await mkdir(partialRoot);
       await writeArchiveConfig(
         partialRoot,
-        makeArchiveConfig({ ...downloadOptions, url: `${partialServer.origin}/docs` }, 'website')
+        makeArchiveConfig({ ...downloadOptions, url: `${partialServer.origin}/docs` }, 'website'),
       ).pipe(Effect.provide(TestLayer), Effect.runPromise);
 
       const unparseableRoot = path.join(outputDirectory, 'unparseable');
       await mkdir(unparseableRoot);
       await writeArchiveConfig(
         unparseableRoot,
-        makeArchiveConfig({ ...downloadOptions, url: 'https://github.com/acme' }, 'github')
+        makeArchiveConfig({ ...downloadOptions, url: 'https://github.com/acme' }, 'github'),
       ).pipe(Effect.provide(TestLayer), Effect.runPromise);
 
       const authenticated = await updateDocumentationArchives({
@@ -118,16 +134,23 @@ describe('managed archive updates', () => {
         configPath: path.join(unparseableRoot, archiveConfigFilename),
         message: 'GitHub URLs must include an owner and repository',
       });
-      expect(authenticated.failures.map((failure) => failure.message).join('\n')).toContain('Archive remained partial');
-      expect(authenticated.failures.map((failure) => failure.message).join('\n')).toMatch(/Invalid JSON: .*JSON/);
-      expect(await readFile(path.join(initial.rootDirectory, archiveConfigFilename), 'utf8')).not.toContain(
-        'runtime-only-token'
+      expect(authenticated.failures.map((failure) => failure.message).join('\n')).toContain(
+        'Archive remained partial',
       );
+      expect(authenticated.failures.map((failure) => failure.message).join('\n')).toMatch(
+        /Invalid JSON: .*JSON/,
+      );
+      expect(
+        await readFile(path.join(initial.rootDirectory, archiveConfigFilename), 'utf8'),
+      ).not.toContain('runtime-only-token');
 
       const empty = path.join(outputDirectory, 'empty');
       await mkdir(empty);
       await expect(
-        updateDocumentationArchives({ outputDirectory: empty }).pipe(Effect.provide(TestLayer), Effect.runPromise)
+        updateDocumentationArchives({ outputDirectory: empty }).pipe(
+          Effect.provide(TestLayer),
+          Effect.runPromise,
+        ),
       ).resolves.toEqual({ configsFound: 0, archivesUpdated: 0, failures: [] });
     } finally {
       await server.close();

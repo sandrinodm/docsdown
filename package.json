@@ -2,73 +2,55 @@
   "name": "docsdown",
   "version": "0.4.0",
   "description": "Download documentation websites and GitHub repositories as searchable local Markdown, including media.",
-  "type": "module",
-  "exports": {},
-  "bin": {
-    "docsdown": "dist/cli.js"
-  },
-  "files": [
-    "assets/docsdown-banner.webp",
-    "dist",
-    "README.md",
-    "SECURITY.md",
-    "LICENSE"
+  "keywords": [
+    "cli",
+    "crawler",
+    "documentation",
+    "effect",
+    "github",
+    "markdown",
+    "offline"
   ],
-  "scripts": {
-    "build": "vp pack",
-    "check": "vp check && npm run lint:jsdoc && npm run typecheck",
-    "check:fix": "vp check --fix && npm run lint:jsdoc && npm run typecheck",
-    "dev": "tsx src/cli.ts",
-    "lint:jsdoc": "jsdoc-lint src",
-    "prepack": "npm run build",
-    "test": "vp test run",
-    "test:coverage": "vp test run --coverage",
-    "typecheck": "tsc -p tsconfig.json --noEmit"
-  },
-  "engines": {
-    "node": ">=24"
-  },
-  "packageManager": "npm@12.2.0",
-  "allowScripts": {
-    "esbuild": true,
-    "fsevents": true
-  },
-  "overrides": {
-    "get-uri@8.0.1": {
-      "basic-ftp": "^6.2.1"
-    },
-    "release-it": {
-      "undici": "^7.30.0"
-    },
-    "vite": "npm:@voidzero-dev/vite-plus-core@1.0.0",
-    "vitest": "5.0.1"
-  },
+  "homepage": "https://github.com/sandrinodm/docsdown#readme",
+  "bugs": "https://github.com/sandrinodm/docsdown/issues",
   "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/sandrinodm/docsdown.git"
   },
-  "bugs": {
-    "url": "https://github.com/sandrinodm/docsdown/issues"
+  "bin": {
+    "docsdown": "dist/cli.js"
   },
-  "homepage": "https://github.com/sandrinodm/docsdown#readme",
-  "keywords": [
-    "cli",
-    "documentation",
-    "markdown",
-    "offline",
-    "crawler",
-    "github",
-    "effect"
+  "files": [
+    "dist",
+    "docs",
+    "LICENSE",
+    "README.md"
   ],
+  "type": "module",
+  "exports": {
+    "./package.json": "./package.json"
+  },
   "publishConfig": {
-    "access": "public",
-    "provenance": true
+    "access": "public"
+  },
+  "scripts": {
+    "build": "vp pack",
+    "check": "effect-tsgo vp check",
+    "dev": "node src/cli.ts",
+    "lint:fix": "effect-tsgo vp check --fix",
+    "prepack": "vp pack",
+    "prepare": "vp config",
+    "ready": "pnpm check && vp test --coverage",
+    "test": "vp test",
+    "test:coverage": "vp test --coverage",
+    "test:package": "node scripts/package-smoke.mjs",
+    "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@effect/platform-node": "^4.0.0",
+    "@effect/platform-node": "catalog:",
     "cheerio": "^1.2.0",
-    "effect": "^4.0.0",
+    "effect": "catalog:",
     "rehype-parse": "^9.0.1",
     "rehype-remark": "^10.0.1",
     "remark-frontmatter": "^5.0.0",
@@ -77,16 +59,25 @@
     "remark-parse": "^11.0.0",
     "remark-stringify": "^11.0.0",
     "unified": "^11.0.5",
-    "unist-util-visit": "^5.1.0"
+    "unist-util-visit": "^5.2.0"
   },
   "devDependencies": {
-    "@types/node": "^26.6.4",
-    "@vitest/coverage-v8": "5.0.1",
-    "jsdoc-lint": "^0.6.0",
-    "release-it": "^21.1.0",
-    "tsx": "^4.23.15",
-    "typescript": "^7.0.2",
-    "vitest": "5.0.1",
-    "vite-plus": "1.0.0"
+    "@effect/tsgo": "catalog:",
+    "@types/mdast": "catalog:",
+    "@types/node": "catalog:",
+    "@vitest/coverage-v8": "catalog:",
+    "@yieldkit/oxlint-config": "catalog:",
+    "typescript": "catalog:",
+    "vite-plus": "catalog:"
+  },
+  "devEngines": {
+    "packageManager": {
+      "name": "pnpm",
+      "version": "12.25.1",
+      "onFail": "download"
+    }
+  },
+  "engines": {
+    "node": "^24.11.0 || >=26.0.0"
   }
 }

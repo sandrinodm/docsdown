@@ -1,43 +1,35 @@
-import * as path from 'node:path';
-import { Console, Effect, Redacted, Result, Schema } from 'effect';
+import type { Redacted } from 'effect';
+
+import { Console, Effect, Result } from 'effect';
 import * as HttpClient from 'effect/http/HttpClient';
-import { runArchive } from './archive-run.js';
-import { DownloadError, parseInput } from './errors.js';
-import type { DownloadOptions } from './providers.js';
+import * as path from 'node:path';
+
+import type { ArchiveRecorder } from './archive-run.ts';
+import type { GitHubFileUrls, GitHubProviderConfig } from './github-api.ts';
+import type { GitHubSnapshotPlan, GitHubTarget } from './github-snapshot.ts';
+import type { LocalizationPolicy } from './markdown.ts';
+import type { DownloadOptions } from './providers.ts';
+
+import { runArchive } from './archive-run.ts';
+import { DownloadError, parseInput } from './errors.ts';
+import {
+  fetchDefaultBranch,
+  fetchTree,
+  githubHeaders,
+  makeFileUrls,
+  requireSuccess,
+  treeUrlFor,
+} from './github-api.ts';
 import {
   isSafeGitHubPath,
   parseGitHubUrl,
   planGitHubSnapshot,
   resolveGitHubScopes,
-  type GitHubTarget,
-} from './github-snapshot.js';
-import { localizeDocument, type LocalizationPolicy } from './markdown.js';
-import { mediaFilePath, safeDecode } from './paths.js';
-import { packageUserAgent } from './package.js';
-
-export { parseGitHubUrl, resolveGitHubScopes, type GitHubTarget } from './github-snapshot.js';
-
-/**
- * Network origins used by the GitHub provider.
- *
- * Supplying these explicitly keeps production defaults out of tests and allows GitHub-compatible servers later.
- */
-export interface GitHubProviderConfig {
-  /**
-   * REST API origin without a trailing slash.
-   */
-  readonly apiBaseUrl: string;
-
-  /**
-   * Browser URL origin used in manifests and Markdown frontmatter.
-   */
-  readonly webBaseUrl: string;
-
-  /**
-   * Raw-content origin used for unauthenticated public file downloads.
-   */
-  readonly rawBaseUrl: string;
-}
+} from './github-snapshot.ts';
+import { localizeDocument } from './markdown.ts';
+import { omitUndefined } from './omit-undefined.ts';
+import { packageUserAgent } from './package.ts';
+import { mediaFilePath, safeDecode } from './paths.ts';
 
 /**
  * Production GitHub endpoints used by automatic provider dispatch.
@@ -60,124 +52,326 @@ export const githubProviderConfig: GitHubProviderConfig = {
 };
 
 /**
- * GitHub repository metadata required when an input URL does not select a ref.
+ * Accept header for page downloads from public raw content.
  */
-const RepositoryResponse = Schema.Struct({
-  default_branch: Schema.String,
+const PAGE_ACCEPT = 'text/markdown, text/plain;q=0.9';
+
+/**
+ * Accept header for referenced images and videos.
+ */
+const MEDIA_ACCEPT = 'image/*,video/*,*/*;q=0.1';
+
+/**
+ * Download options of the GitHub provider: the shared options plus the token and the folders to
+ * include.
+ */
+type GitHubDownloadOptions = DownloadOptions & {
+  /**
+   * Token sent to the GitHub API, never to other hosts.
+   */
+  readonly githubToken?: Redacted.Redacted;
+
+  /**
+   * Repository-relative folders to include; empty or missing archives the URL's whole scope.
+   */
+  readonly githubPaths?: ReadonlyArray<string>;
+};
+
+/**
+ * Everything the page and media downloads of one GitHub snapshot share.
+ */
+type GitHubSnapshotRun = {
+  /**
+   * Options the user started the download with.
+   */
+  readonly options: GitHubDownloadOptions;
+
+  /**
+   * Recorder that writes pages, media and failures into the archive.
+   */
+  readonly archive: ArchiveRecorder;
+
+  /**
+   * Repository the URL points at.
+   */
+  readonly target: GitHubTarget;
+
+  /**
+   * Branch, tag or commit every file is read from.
+   */
+  readonly ref: string;
+
+  /**
+   * Absolute archive root.
+   */
+  readonly rootDirectory: string;
+
+  /**
+   * Markdown files and blob sizes selected for this snapshot.
+   */
+  readonly plan: GitHubSnapshotPlan;
+
+  /**
+   * URL builders for files of the repository at `ref`.
+   */
+  readonly fileUrls: GitHubFileUrls;
+
+  /**
+   * Repository paths of the planned Markdown files, which links may be rewritten to.
+   */
+  readonly selectedPaths: ReadonlySet<string>;
+};
+
+/**
+ * Downloads Markdown files and their referenced media from one GitHub repository scope.
+ *
+ * The recursive Git tree discovers files without the Contents endpoint's 1,000-entry directory
+ * limit. A truncated tree produces a partial manifest and suppresses stale cleanup, preventing
+ * incomplete discovery from deleting prior files.
+ */
+export const downloadGitHubRepository = Effect.fn('downloadGitHubRepository')(function* (
+  options: GitHubDownloadOptions,
+  config: GitHubProviderConfig,
+) {
+  const target = yield* parseInput(() => parseGitHubUrl(options.url));
+  const requestedScopes = yield* parseInput(() =>
+    resolveGitHubScopes(target, options.githubPaths ?? []),
+  );
+  const rootDirectory = path.resolve(options.outputDirectory);
+  return yield* runArchive(
+    omitUndefined({
+      provider: 'github' as const,
+      source: options.url,
+      scopePath: target.repositoryPath || '/',
+      scopePaths: requestedScopes.length === 0 ? ['/'] : requestedScopes,
+      outputDirectory: rootDirectory,
+      concurrency: options.concurrency,
+      maxMediaBytes: options.maxMediaBytes,
+      cleanupEnabled: !options.keepStale,
+      onMediaFailure: options.verbose ? reportMediaFailure : undefined,
+    }),
+    (archive) => acquireGitHubSnapshot({ options, config, target, rootDirectory, archive }),
+  );
 });
 
 /**
- * One file or directory returned by GitHub's Git Trees endpoint.
+ * Reports recoverable media failures without changing the run result.
  */
-const TreeEntry = Schema.Struct({
-  path: Schema.String,
-  type: Schema.String,
-  size: Schema.optional(Schema.Number),
-});
+const reportMediaFailure = (failure: { readonly url: string; readonly message: string }) =>
+  Console.log(`Skipped media ${failure.url}: ${failure.message}`);
 
 /**
- * Recursive repository tree used to discover Markdown without per-directory API limits.
+ * Resolves the ref and tree, plans the snapshot and downloads every planned page. Fails when the
+ * scope holds no Markdown or no page could be downloaded.
  */
-const TreeResponse = Schema.Struct({
-  truncated: Schema.Boolean,
-  tree: Schema.Array(TreeEntry),
-});
-
-/**
- * Produces headers accepted by the versioned GitHub REST API.
- */
-const githubHeaders = (token: Redacted.Redacted<string> | undefined, accept: string): Record<string, string> => ({
-  accept,
-  'user-agent': packageUserAgent,
-  'x-github-api-version': '2022-11-28',
-  ...(token ? { authorization: `Bearer ${Redacted.value(token)}` } : {}),
-});
-
-/**
- * Percent-encodes repository path segments while retaining their hierarchy.
- */
-const encodeRepositoryPath = (value: string): string => value.split('/').map(encodeURIComponent).join('/');
-
-/**
- * Converts unsuccessful REST responses into provider failures before reading their bodies.
- */
-const requireSuccess = (status: number, url: URL): Effect.Effect<void, DownloadError> =>
-  status >= 200 && status < 300
-    ? Effect.void
-    : Effect.fail(new DownloadError({ url: url.href, message: `HTTP ${status} for ${url.href}` }));
-
-/**
- * Fetches and validates JSON from a GitHub REST endpoint.
- */
-const requestJson = <A, I, R>(
-  url: URL,
-  schema: Schema.Codec<A, I, R, unknown>,
-  token: Redacted.Redacted<string> | undefined
-) =>
-  Effect.gen(function* () {
-    const response = yield* HttpClient.get(url, {
-      headers: githubHeaders(token, 'application/vnd.github+json'),
+const acquireGitHubSnapshot = Effect.fn('acquireGitHubSnapshot')(function* (
+  request: Pick<GitHubSnapshotRun, 'options' | 'target' | 'rootDirectory' | 'archive'> & {
+    readonly config: GitHubProviderConfig;
+  },
+) {
+  const { options, config, target, archive } = request;
+  const token = options.githubToken;
+  // URLs without a branch, tag, or commit archive the repository's default branch.
+  const ref = target.ref ?? (yield* fetchDefaultBranch(config, target, token));
+  const treeUrl = treeUrlFor(config, target, ref);
+  const tree = yield* fetchTree(treeUrl, token);
+  const plan = yield* parseInput(() =>
+    planGitHubSnapshot(
+      omitUndefined({
+        url: options.url,
+        defaultRef: ref,
+        includes: options.githubPaths ?? [],
+        maxPages: options.maxPages,
+        singlePage: options.singlePage,
+        tree: { truncated: tree.truncated, entries: tree.tree },
+      }),
+    ),
+  );
+  if (plan.markdown.length === 0) {
+    return yield* new DownloadError({
+      url: options.url,
+      message: `No Markdown files found in ${options.url}`,
     });
-    yield* requireSuccess(response.status, url);
+  }
 
-    const json = yield* response.json;
-    return yield* Schema.decodeUnknownEffect(schema)(json);
+  if (tree.truncated) {
+    yield* archive.recordFailure({
+      url: treeUrl.href,
+      message: 'GitHub truncated the recursive repository tree',
+    });
+  }
+
+  const run: GitHubSnapshotRun = {
+    ...request,
+    ref,
+    plan,
+    fileUrls: makeFileUrls(config, target, ref),
+    selectedPaths: new Set(plan.markdown.map((entry) => entry.path)),
+  };
+  const pagesDownloaded = yield* downloadGitHubPages(run);
+  if (pagesDownloaded === 0) {
+    return yield* new DownloadError({
+      url: options.url,
+      message: `No Markdown files could be downloaded from ${options.url}`,
+    });
+  }
+
+  return { truncated: plan.truncated };
+});
+
+/**
+ * Downloads every planned page, recording and printing each failure. Returns how many pages were
+ * written.
+ */
+const downloadGitHubPages = Effect.fn('downloadGitHubPages')(function* (run: GitHubSnapshotRun) {
+  const results = yield* Effect.forEach(
+    run.plan.markdown,
+    ({ path: filePath }, order) =>
+      Effect.result(downloadGitHubPage(run, filePath, order)).pipe(
+        Effect.map((result) => ({ filePath, result })),
+      ),
+    { concurrency: run.options.concurrency },
+  );
+
+  let pagesDownloaded = 0;
+  for (const { filePath, result } of results) {
+    if (Result.isSuccess(result)) {
+      pagesDownloaded += 1;
+      continue;
+    }
+
+    const url = run.fileUrls.browser(filePath).href;
+    yield* run.archive.recordFailure({ url, message: result.failure.message });
+    yield* Console.log(`Failed ${url}: ${result.failure.message}`);
+  }
+
+  return pagesDownloaded;
+});
+
+/**
+ * Downloads, localizes, and records one planned repository Markdown file.
+ */
+const downloadGitHubPage = Effect.fn('downloadGitHubPage')(function* (
+  run: GitHubSnapshotRun,
+  filePath: string,
+  order: number,
+) {
+  const { options } = run;
+  if (options.verbose) {
+    yield* Console.log(`Fetching ${filePath}`);
+  }
+
+  const request = repositoryFileRequest(run, filePath, PAGE_ACCEPT);
+  const response = yield* HttpClient.get(request.url, { headers: request.headers });
+  yield* requireSuccess(response.status, request.url);
+
+  const pageFile = pageDestination(run.rootDirectory, filePath);
+  const localized = localizeDocument(
+    {
+      format: filePath.toLowerCase().endsWith('.mdx') ? 'mdx' : 'markdown',
+      source: yield* response.text,
+      url: run.fileUrls.linkBase(filePath),
+      file: pageFile,
+    },
+    localizationPolicy(run),
+  );
+  yield* Effect.forEach(localized.media, (mediaUrl) => downloadMedia(run, mediaUrl), {
+    concurrency: options.concurrency,
   });
 
-/**
- * Percent-encodes the `owner/repository` pair used by every GitHub URL shape.
- */
-const repositorySlug = (target: GitHubTarget): string =>
-  `${encodeURIComponent(target.owner)}/${encodeURIComponent(target.repository)}`;
+  const title = localized.title ?? fallbackTitle(filePath);
+  const sourceUrl = run.fileUrls.browser(filePath);
+  yield* run.archive.writePage({
+    url: sourceUrl.href,
+    title,
+    strategy: 'github-raw',
+    order,
+    destination: pageFile,
+    content: withGitHubFrontmatter(localized.markdown, sourceUrl, title, run.ref),
+  });
+
+  if (!options.verbose) {
+    yield* Console.log(`Downloaded ${filePath}`);
+  }
+});
 
 /**
- * Builds a REST endpoint beneath `/repos/{owner}/{repository}`.
+ * Where links in a downloaded page point: pages of this snapshot and mirrored media.
  */
-const repositoryApiUrl = (config: GitHubProviderConfig, target: GitHubTarget, suffix = ''): URL =>
-  new URL(`${config.apiBaseUrl}/repos/${repositorySlug(target)}${suffix}`);
+const localizationPolicy = (run: GitHubSnapshotRun): LocalizationPolicy => ({
+  /**
+   * Rewrites links only when their repository documents belong to this snapshot.
+   */
+  pageFile: (url) => {
+    const repositoryPath = repositoryPathFromUrl(url, run.target, run.ref);
+    return repositoryPath && run.selectedPaths.has(repositoryPath)
+      ? pageDestination(run.rootDirectory, repositoryPath)
+      : undefined;
+  },
+
+  /**
+   * Mirrors repository media separately from external media grouped by origin.
+   */
+  mediaFile: (url) => mediaDestination(run, url),
+});
 
 /**
- * URL builders for files of one repository at one ref.
+ * Local file for a media URL: repository files keep their hierarchy under a reserved subtree,
+ * external media is grouped by origin.
  */
-const makeFileUrls = (config: GitHubProviderConfig, target: GitHubTarget, ref: string) => {
-  const slug = repositorySlug(target);
-  const encodedRef = encodeURIComponent(ref);
+const mediaDestination = (run: GitHubSnapshotRun, url: URL): string => {
+  const repositoryPath = repositoryPathFromUrl(url, run.target, run.ref);
+  return repositoryPath
+    ? repositoryMediaDestination(run.rootDirectory, repositoryPath)
+    : mediaFilePath(run.rootDirectory, url);
+};
+
+/**
+ * Chooses how to fetch a repository file: the Contents API with the token, or public raw content
+ * without it.
+ */
+const repositoryFileRequest = (run: GitHubSnapshotRun, filePath: string, publicAccept: string) => {
+  const token = run.options.githubToken;
+  if (token) {
+    return {
+      url: run.fileUrls.contents(filePath),
+      headers: githubHeaders(token, 'application/vnd.github.raw+json'),
+    };
+  }
 
   return {
-    /**
-     * Browser URL recorded in manifests and frontmatter as the page source.
-     */
-    browser: (filePath: string): URL =>
-      new URL(`${config.webBaseUrl}/${slug}/blob/${encodedRef}/${encodeRepositoryPath(filePath)}`),
-
-    /**
-     * Contents API endpoint used for authenticated downloads.
-     */
-    contents: (filePath: string): URL => {
-      const url = repositoryApiUrl(config, target, `/contents/${encodeRepositoryPath(filePath)}`);
-      url.searchParams.set('ref', ref);
-      return url;
-    },
-
-    /**
-     * Raw-content endpoint used for unauthenticated public downloads.
-     */
-    rawDownload: (filePath: string): URL =>
-      new URL(`${config.rawBaseUrl}/${slug}/${encodedRef}/${encodeRepositoryPath(filePath)}`),
-
-    /**
-     * Canonical raw URL that relative links inside a Markdown file are resolved against.
-     *
-     * This always uses the public GitHub host, independent of `config`, so links written as absolute
-     * `raw.githubusercontent.com` or `github.com/.../blob/...` URLs are recognized as repository files.
-     */
-    linkBase: (filePath: string): URL =>
-      new URL(`https://raw.githubusercontent.com/${slug}/${encodedRef}/${encodeRepositoryPath(filePath)}`),
+    url: run.fileUrls.rawDownload(filePath),
+    headers: { accept: publicAccept, 'user-agent': packageUserAgent },
   };
 };
 
 /**
- * Recovers a repository-relative path from raw-content or GitHub blob URLs for the selected repository and ref.
+ * Downloads one referenced image or video, reading repository files through the same channel as
+ * pages.
+ *
+ * The repository token is never sent to external media hosts.
+ */
+const downloadMedia = (run: GitHubSnapshotRun, mediaUrl: URL) => {
+  const repositoryPath = repositoryPathFromUrl(mediaUrl, run.target, run.ref);
+  const request =
+    repositoryPath === undefined
+      ? { url: mediaUrl, headers: { accept: MEDIA_ACCEPT, 'user-agent': packageUserAgent } }
+      : repositoryFileRequest(run, repositoryPath, MEDIA_ACCEPT);
+  return run.archive.downloadMedia(
+    omitUndefined({
+      url: mediaUrl.href,
+      requestUrl: request.url.href,
+      httpErrorUrl: request.url.href,
+      destination: mediaDestination(run, mediaUrl),
+      headers: request.headers,
+      knownBytes: repositoryPath === undefined ? undefined : run.plan.blobSize(repositoryPath),
+    }),
+  );
+};
+
+/**
+ * Recovers a repository-relative path from raw-content or GitHub blob URLs for the selected
+ * repository and ref.
  */
 const repositoryPathFromUrl = (url: URL, target: GitHubTarget, ref: string): string | undefined => {
   const segments = url.pathname
@@ -223,8 +417,7 @@ const repositoryMediaDestination = (rootDirectory: string, repositoryPath: strin
  */
 const fallbackTitle = (repositoryPath: string): string => {
   const filename = path.posix.basename(repositoryPath).replace(/\.(?:md|mdx|markdown)$/i, '');
-
-  return filename.replace(/[-_]+/g, ' ').trim() || repositoryPath;
+  return filename.replaceAll(/[-_]+/g, ' ').trim() || repositoryPath;
 };
 
 /**
@@ -243,207 +436,3 @@ const withGitHubFrontmatter = (markdown: string, source: URL, title: string, ref
     '',
     markdown.trimStart(),
   ].join('\n');
-
-/**
- * Downloads Markdown files and their referenced media from one GitHub repository scope.
- *
- * The recursive Git tree discovers files without the Contents endpoint's 1,000-entry directory limit. A truncated tree
- * produces a partial manifest and suppresses stale cleanup, preventing incomplete discovery from deleting prior files.
- */
-export const downloadGitHubRepository = Effect.fn('downloadGitHubRepository')(function* (
-  options: DownloadOptions & {
-    readonly githubToken?: Redacted.Redacted<string>;
-    readonly githubPaths?: ReadonlyArray<string>;
-  },
-  config: GitHubProviderConfig
-) {
-  const target = yield* parseInput(() => parseGitHubUrl(options.url));
-  const requestedScopes = yield* parseInput(() => resolveGitHubScopes(target, options.githubPaths ?? []));
-  const rootDirectory = path.resolve(options.outputDirectory);
-  const token = options.githubToken;
-
-  return yield* runArchive(
-    {
-      provider: 'github',
-      source: options.url,
-      scopePath: target.repositoryPath || '/',
-      scopePaths: requestedScopes.length === 0 ? ['/'] : requestedScopes,
-      outputDirectory: rootDirectory,
-      concurrency: options.concurrency,
-      maxMediaBytes: options.maxMediaBytes,
-      cleanupEnabled: !options.keepStale,
-      ...(options.verbose
-        ? {
-            /**
-             * Reports recoverable media failures without changing the run result.
-             */
-            onMediaFailure: (failure: { readonly url: string; readonly message: string }) =>
-              Console.log(`Skipped media ${failure.url}: ${failure.message}`),
-          }
-        : {}),
-    },
-    (archive) =>
-      Effect.gen(function* () {
-        // URLs without a branch, tag, or commit archive the repository's default branch.
-        const ref =
-          target.ref ??
-          (yield* requestJson(repositoryApiUrl(config, target), RepositoryResponse, token)).default_branch;
-        const fileUrls = makeFileUrls(config, target, ref);
-
-        const treeUrl = repositoryApiUrl(config, target, `/git/trees/${encodeURIComponent(ref)}`);
-        treeUrl.searchParams.set('recursive', '1');
-        const tree = yield* requestJson(treeUrl, TreeResponse, token);
-
-        const plan = yield* parseInput(() =>
-          planGitHubSnapshot({
-            url: options.url,
-            defaultRef: ref,
-            includes: options.githubPaths ?? [],
-            ...(options.maxPages === undefined ? {} : { maxPages: options.maxPages }),
-            singlePage: options.singlePage,
-            tree: { truncated: tree.truncated, entries: tree.tree },
-          })
-        );
-
-        if (plan.markdown.length === 0) {
-          return yield* new DownloadError({ url: options.url, message: `No Markdown files found in ${options.url}` });
-        }
-
-        if (tree.truncated) {
-          yield* archive.recordFailure({
-            url: treeUrl.href,
-            message: 'GitHub truncated the recursive repository tree',
-          });
-        }
-
-        const selectedPaths = new Set(plan.markdown.map((entry) => entry.path));
-        const localizationPolicy: LocalizationPolicy = {
-          /**
-           * Rewrites links only when their repository documents belong to this snapshot.
-           */
-          pageFile: (url) => {
-            const repositoryPath = repositoryPathFromUrl(url, target, ref);
-            return repositoryPath && selectedPaths.has(repositoryPath)
-              ? pageDestination(rootDirectory, repositoryPath)
-              : undefined;
-          },
-          /**
-           * Mirrors repository media separately from external media grouped by origin.
-           */
-
-          mediaFile: (url) => {
-            const repositoryPath = repositoryPathFromUrl(url, target, ref);
-            return repositoryPath
-              ? repositoryMediaDestination(rootDirectory, repositoryPath)
-              : mediaFilePath(rootDirectory, url);
-          },
-        };
-
-        /**
-         * Chooses how to fetch a repository file: the Contents API with the token, or public raw content without it.
-         */
-        const repositoryFileRequest = (filePath: string, publicAccept: string) =>
-          token
-            ? { url: fileUrls.contents(filePath), headers: githubHeaders(token, 'application/vnd.github.raw+json') }
-            : {
-                url: fileUrls.rawDownload(filePath),
-                headers: { accept: publicAccept, 'user-agent': packageUserAgent },
-              };
-
-        /**
-         * Downloads one referenced image or video, reading repository files through the same channel as pages.
-         *
-         * The repository token is never sent to external media hosts.
-         */
-        const downloadMedia = (mediaUrl: URL) => {
-          const mediaAccept = 'image/*,video/*,*/*;q=0.1';
-          const repositoryPath = repositoryPathFromUrl(mediaUrl, target, ref);
-          const request =
-            repositoryPath === undefined
-              ? { url: mediaUrl, headers: { accept: mediaAccept, 'user-agent': packageUserAgent } }
-              : repositoryFileRequest(repositoryPath, mediaAccept);
-
-          const knownBytes = repositoryPath === undefined ? undefined : plan.blobSize(repositoryPath);
-
-          return archive.downloadMedia({
-            url: mediaUrl.href,
-            requestUrl: request.url.href,
-            httpErrorUrl: request.url.href,
-            destination: localizationPolicy.mediaFile(mediaUrl) as string,
-            headers: request.headers,
-            ...(knownBytes !== undefined ? { knownBytes } : {}),
-          });
-        };
-
-        /**
-         * Downloads, localizes, and records one planned repository Markdown file.
-         */
-        const processPage = Effect.fnUntraced(function* (filePath: string, order: number) {
-          if (options.verbose) {
-            yield* Console.log(`Fetching ${filePath}`);
-          }
-
-          const request = repositoryFileRequest(filePath, 'text/markdown, text/plain;q=0.9');
-          const response = yield* HttpClient.get(request.url, { headers: request.headers });
-          yield* requireSuccess(response.status, request.url);
-
-          const pageFile = pageDestination(rootDirectory, filePath);
-          const localized = localizeDocument(
-            {
-              format: filePath.toLowerCase().endsWith('.mdx') ? 'mdx' : 'markdown',
-              source: yield* response.text,
-              url: fileUrls.linkBase(filePath),
-              file: pageFile,
-            },
-            localizationPolicy
-          );
-          yield* Effect.forEach(localized.media, (mediaUrl) => downloadMedia(mediaUrl), {
-            concurrency: options.concurrency,
-          });
-
-          const title = localized.title ?? fallbackTitle(filePath);
-          const sourceUrl = fileUrls.browser(filePath);
-          yield* archive.writePage({
-            url: sourceUrl.href,
-            title,
-            strategy: 'github-raw',
-            order,
-            destination: pageFile,
-            content: withGitHubFrontmatter(localized.markdown, sourceUrl, title, ref),
-          });
-
-          if (!options.verbose) {
-            yield* Console.log(`Downloaded ${filePath}`);
-          }
-        });
-
-        const results = yield* Effect.forEach(
-          plan.markdown,
-          ({ path: filePath }, order) =>
-            Effect.result(processPage(filePath, order)).pipe(Effect.map((result) => ({ filePath, result }))),
-          { concurrency: options.concurrency }
-        );
-
-        let pagesDownloaded = 0;
-        for (const { filePath, result } of results) {
-          if (Result.isSuccess(result)) {
-            pagesDownloaded += 1;
-            continue;
-          }
-
-          const url = fileUrls.browser(filePath).href;
-          yield* archive.recordFailure({ url, message: result.failure.message });
-          yield* Console.log(`Failed ${url}: ${result.failure.message}`);
-        }
-
-        if (pagesDownloaded === 0) {
-          return yield* new DownloadError({
-            url: options.url,
-            message: `No Markdown files could be downloaded from ${options.url}`,
-          });
-        }
-
-        return { truncated: plan.truncated };
-      })
-  );
-});
