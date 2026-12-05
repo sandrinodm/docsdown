@@ -329,6 +329,46 @@ export const discoverArchiveConfigs = Effect.fn('discoverArchiveConfigs')(functi
   const configPaths: Array<string> = [];
 
   /**
+   * Checks whether a specific marker filename currently exists as a regular file inside
+   * `directory`.
+   */
+  const hasRegularMarker = (
+    directory: string,
+    filename: string,
+  ): Effect.Effect<boolean, PlatformError.PlatformError> =>
+    Effect.gen(function* () {
+      const safePath = yield* outputBoundary
+        .resolveFile(path.join(directory, filename))
+        .pipe(Effect.option);
+      if (Option.isNone(safePath)) {
+        return false;
+      }
+
+      const info = yield* lstatIfPresent(fileSystem, safePath.value);
+      return info?.type === 'File';
+    });
+
+  /**
+   * Checks lock-then-config directly on disk so a lock->config handoff between `readDirectory` and
+   * `lstat` can never cause discovery to miss both markers and descend into `content/` or
+   * `media/`.
+   */
+  const isLiveArchiveRoot = (
+    directory: string,
+  ): Effect.Effect<boolean, PlatformError.PlatformError> =>
+    Effect.gen(function* () {
+      if (yield* hasRegularMarker(directory, ARCHIVE_LOCK_FILENAME)) {
+        return true;
+      }
+
+      if (yield* hasRegularMarker(directory, archiveConfigFilename)) {
+        return true;
+      }
+
+      return yield* hasRegularMarker(directory, legacyArchiveConfigFilename);
+    });
+
+  /**
    * Walks verified real directories without allowing recursive discovery to follow symlinks.
    */
   const discover = (directory: string): Effect.Effect<void, PlatformError.PlatformError> =>
@@ -359,11 +399,12 @@ export const discoverArchiveConfigs = Effect.fn('discoverArchiveConfigs')(functi
       }
 
       // Only regular marker files (never a directory named `docsdown.json`) mark an archive root.
-      // Including `.docsdown.lock` also prevents descending into `content/` or `media/` during an
-      // initial download before `docsdown.json` has been written.
-      const isArchiveRoot = verifiedEntries.some(
-        ({ entry, info }) => info.type === 'File' && archiveRootMarkerFilenames.has(entry),
-      );
+      // Re-checking lock-then-config directly closes the handoff window when `.docsdown.lock` is
+      // released right after `docsdown.json` is written.
+      const isArchiveRoot =
+        verifiedEntries.some(
+          ({ entry, info }) => info.type === 'File' && archiveRootMarkerFilenames.has(entry),
+        ) || (yield* isLiveArchiveRoot(directory));
 
       // A not-yet-migrated archive may briefly hold both names; the current regular file wins.
       const hasCurrentConfig = verifiedEntries.some(

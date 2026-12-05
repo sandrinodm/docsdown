@@ -162,6 +162,75 @@ describe('archive update configuration', () => {
     ]);
   });
 
+  it('closes the lock-to-config handoff window so discovery never descends into generated content', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'docsdown-config-handoff-'));
+    temporaryDirectories.push(root);
+    const config = makeArchiveConfig(options, 'website');
+
+    // Simulate the exact handoff: `readDirectory` saw `['content', '.docsdown.lock']`, then the
+    // writer published `docsdown.json` and removed `.docsdown.lock` before `lstat` ran.
+    const handoffArchive = path.join(root, 'handoff');
+    await mkdir(path.join(handoffArchive, 'content'), { recursive: true });
+    await writeFile(
+      path.join(handoffArchive, 'content', archiveConfigFilename),
+      JSON.stringify(config),
+    );
+    await run(writeArchiveConfig(handoffArchive, config));
+
+    const legacyHandoff = path.join(root, 'legacy-handoff');
+    await mkdir(path.join(legacyHandoff, 'content'), { recursive: true });
+    await writeFile(
+      path.join(legacyHandoff, 'content', archiveConfigFilename),
+      JSON.stringify(config),
+    );
+    await writeFile(path.join(legacyHandoff, legacyArchiveConfigFilename), JSON.stringify(config));
+
+    const lockHandoff = path.join(root, 'lock-handoff');
+    await mkdir(path.join(lockHandoff, 'content'), { recursive: true });
+    await writeFile(
+      path.join(lockHandoff, 'content', archiveConfigFilename),
+      JSON.stringify(config),
+    );
+    await writeFile(path.join(lockHandoff, ARCHIVE_LOCK_FILENAME), '');
+
+    const escapingMarker = path.join(root, 'escaping-marker');
+    const outside = await mkdtemp(path.join(tmpdir(), 'docsdown-config-outside-'));
+    temporaryDirectories.push(outside);
+    await mkdir(escapingMarker, { recursive: true });
+    await writeFile(path.join(outside, 'lock'), '');
+    await symlink(path.join(outside, 'lock'), path.join(escapingMarker, ARCHIVE_LOCK_FILENAME));
+
+    const handoffLayer = Layer.effect(
+      FileSystem.FileSystem,
+      Effect.gen(function* () {
+        const base = yield* FileSystem.FileSystem;
+        return {
+          ...base,
+          readDirectory: (directory: string) => {
+            const resolved = path.resolve(directory);
+            if (
+              resolved === path.resolve(handoffArchive) ||
+              resolved === path.resolve(legacyHandoff)
+            ) {
+              return Effect.succeed(['content', ARCHIVE_LOCK_FILENAME]);
+            }
+
+            if (resolved === path.resolve(lockHandoff)) {
+              return Effect.succeed(['content']);
+            }
+
+            return base.readDirectory(directory);
+          },
+        };
+      }),
+    ).pipe(Layer.provide(NodeServices.layer));
+    const discovered = await discoverArchiveConfigs(root).pipe(
+      Effect.provide(handoffLayer),
+      Effect.runPromise,
+    );
+    expect(discovered).toEqual([]);
+  });
+
   it('does not overwrite a configuration target outside the archive through a hard link', async () => {
     const parent = await mkdtemp(path.join(tmpdir(), 'docsdown-config-test-'));
     temporaryDirectories.push(parent);

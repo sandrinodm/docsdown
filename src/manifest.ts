@@ -227,7 +227,13 @@ const portableRelativePath = (rootDirectory: string, filePath: string): string =
  * Rejects absolute, traversing, reserved, or non-canonical manifest paths before filesystem use.
  */
 const isSafeArchivePath = (value: string): boolean => {
-  if (!value || value.includes('\\') || path.posix.isAbsolute(value) || value.endsWith('/')) {
+  if (
+    !value ||
+    value.includes('\\') ||
+    value.includes(':') ||
+    path.posix.isAbsolute(value) ||
+    value.endsWith('/')
+  ) {
     return false;
   }
 
@@ -241,8 +247,8 @@ const isSafeArchivePath = (value: string): boolean => {
     return false;
   }
 
-  // Bookkeeping files are never owned content, so a tampered manifest cannot get them deleted.
-  return !bookkeepingFilenames.has(normalized);
+  // Bookkeeping files are never owned content (case-insensitively for macOS/Windows volumes).
+  return !bookkeepingFilenames.has(normalized.toLowerCase());
 };
 
 /**

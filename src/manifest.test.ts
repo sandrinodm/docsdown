@@ -331,6 +331,20 @@ describe('archive manifests', () => {
             sha256: emptyDigest,
             bytes: 0,
           },
+          {
+            path: `C:${ARCHIVE_LOCK_FILENAME}`,
+            kind: 'page',
+            url: 'https://example.com/lock-drive',
+            sha256: emptyDigest,
+            bytes: 0,
+          },
+          {
+            path: ARCHIVE_LOCK_FILENAME.toUpperCase(),
+            kind: 'page',
+            url: 'https://example.com/lock-upper',
+            sha256: emptyDigest,
+            bytes: 0,
+          },
         ],
       }),
     );
