@@ -297,6 +297,84 @@ describe('documentation download', () => {
     }
   });
 
+  it('resolves links against redirect targets and archives each target once', async () => {
+    const requests = new Map<string, number>();
+    const server = await listen((request, response) => {
+      const url = request.url ?? '/';
+      requests.set(url, (requests.get(url) ?? 0) + 1);
+      if (url === '/docs.md') {
+        response.writeHead(200, { 'content-type': 'text/markdown' });
+        response.end('# Docs\n\n[Atom](reference/interfaces/Atom) [Guide](guide)\n');
+        return;
+      }
+
+      if (url === '/docs/reference.md') {
+        response.writeHead(200, { 'content-type': 'text/markdown' });
+        response.end('# Reference\n\n[Base](interfaces/BaseAtom.md)\n');
+        return;
+      }
+
+      if (url === '/docs/guide') {
+        response.writeHead(301, { location: '/docs/guide/' }).end();
+        return;
+      }
+
+      if (url === '/docs/guide/') {
+        response.writeHead(200, { 'content-type': 'text/html' });
+        response.end(
+          '<html><body><main><h1>Guide</h1><a href="setup">Setup</a></main></body></html>',
+        );
+        return;
+      }
+
+      if (url === '/docs/guide/setup.md') {
+        response.writeHead(200, { 'content-type': 'text/markdown' });
+        response.end('# Setup\n');
+        return;
+      }
+
+      // Like tanstack.com, every unknown Markdown path redirects to the reference index.
+      if (url.startsWith('/docs/') && url.endsWith('.md') && url !== '/docs/guide.md') {
+        response.writeHead(308, { location: '/docs/reference.md' }).end();
+        return;
+      }
+
+      response.writeHead(404).end('missing');
+    });
+    const outputDirectory = await mkdtemp(path.join(tmpdir(), 'docsdown-test-'));
+    temporaryDirectories.push(outputDirectory);
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    try {
+      const summary = await downloadSite(
+        options(`${server.origin}/docs/`, outputDirectory, { verbose: true }),
+      ).pipe(Effect.provide(TestLayer), Effect.runPromise);
+      expect(summary.pages).toEqual([
+        { url: `${server.origin}/docs/`, title: 'Docs' },
+        { url: `${server.origin}/docs/reference`, title: 'Reference' },
+        { url: `${server.origin}/docs/guide/`, title: 'Guide' },
+        { url: `${server.origin}/docs/guide/setup`, title: 'Setup' },
+      ]);
+      // The relative link resolves against the redirect target, so it is probed once and skipped.
+      expect([...requests.keys()].filter((url) => url.includes('BaseAtom'))).toEqual([
+        '/docs/interfaces/BaseAtom.md.md',
+      ]);
+      expect(log).toHaveBeenCalledWith(
+        `Skipped ${server.origin}/docs/interfaces/BaseAtom.md: redirects to archived ${server.origin}/docs/reference`,
+      );
+
+      const content = path.join(summary.rootDirectory, 'content');
+      expect(await readFile(path.join(content, 'docs', 'reference.md'), 'utf8')).toContain(
+        `source: "${server.origin}/docs/reference"`,
+      );
+      await expect(access(path.join(content, 'docs', 'reference', 'interfaces'))).rejects.toThrow(
+        'ENOENT',
+      );
+    } finally {
+      log.mockRestore();
+      await server.close();
+    }
+  });
+
   it('converts HTML after both Markdown probes reject their responses', async () => {
     const server = await listen((request, response) => {
       if (request.url === '/html.md') {

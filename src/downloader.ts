@@ -5,10 +5,10 @@ import type { ArchiveRecorder } from './archive-run.ts';
 import type { CrawlFrontier } from './crawl-frontier.ts';
 import type { LocalizationPolicy } from './markdown.ts';
 import type { DownloadOptions } from './providers.ts';
-import type { DocumentStrategy } from './website-fetch.ts';
+import type { DocumentSource, DocumentStrategy } from './website-fetch.ts';
 
 import { runArchive } from './archive-run.ts';
-import { makeCrawlFrontier, pageDestination } from './crawl-frontier.ts';
+import { crawlPageKey, makeCrawlFrontier, pageDestination } from './crawl-frontier.ts';
 import { DownloadError, parseInput } from './errors.ts';
 import { localizeDocument } from './markdown.ts';
 import { omitUndefined } from './omit-undefined.ts';
@@ -16,6 +16,7 @@ import { packageUserAgent } from './package.ts';
 import {
   isInScope,
   isMediaUrl,
+  markdownSuffixUrl,
   mediaFilePath,
   normalizeUrl,
   pageFilePath,
@@ -262,21 +263,31 @@ const indexLinkSkipReason = (crawl: SiteCrawl, link: URL): string | undefined =>
 /**
  * Fetches, localizes, and archives one page together with its media.
  *
- * Returns every link found on the page, including HTML navigation when the content came from
- * Markdown, or no links for a single-page download.
+ * A page whose request was redirected to another in-scope page is archived as that target, so every
+ * URL that redirects to the same document yields one archive page. Returns every link found on the
+ * page, including HTML navigation when the content came from Markdown, or no links for a
+ * single-page download or a redirect to a page that is already archived.
  */
 const processPage = Effect.fnUntraced(function* (
   crawl: SiteCrawl,
   archive: ArchiveRecorder,
-  url: URL,
+  requestedUrl: URL,
   order: number,
 ) {
   const { options } = crawl;
   if (options.verbose) {
-    yield* Console.log(`Fetching ${url.href}`);
+    yield* Console.log(`Fetching ${requestedUrl.href}`);
   }
 
-  const { source, sourceUrl } = yield* fetchPageSource(crawl, url);
+  const { source, sourceUrl, redirectTarget } = yield* fetchPageSource(crawl, requestedUrl);
+  const url =
+    redirectTarget && isInScope(redirectTarget, crawl.startUrl, crawl.scopePath)
+      ? redirectTarget
+      : requestedUrl;
+  if (url !== requestedUrl) {
+    crawl.frontier.exclude(url);
+  }
+
   const isHtml = source.strategy === 'html-conversion';
   const pageFile = pageDestination(crawl.rootDirectory, url);
   const localized = localizeDocument(
@@ -291,12 +302,12 @@ const processPage = Effect.fnUntraced(function* (
   yield* archivePageMedia(crawl, archive, localized.media);
 
   const title = localized.title ?? fallbackTitle(url);
-  yield* archive.writePage({
+  const written = yield* archive.writePage({
     url: url.href,
     title,
     strategy: source.strategy,
     order,
-    dedupeKey: `website-page:${url.href}`,
+    dedupeKey: `website-page:${crawlPageKey(url)}`,
     destination: pageFile,
     content: withFrontmatter(localized.markdown, {
       source: url,
@@ -305,6 +316,11 @@ const processPage = Effect.fnUntraced(function* (
       strategy: source.strategy,
     }),
   });
+  if (!written) {
+    yield* Console.log(`Skipped ${requestedUrl.href}: redirects to archived ${url.href}`);
+    return [];
+  }
+
   if (!options.verbose) {
     yield* Console.log(`Downloaded ${url.href}`);
   }
@@ -315,32 +331,64 @@ const processPage = Effect.fnUntraced(function* (
 
   const navigationLinks = isHtml
     ? extractHtmlLinks(source.body, sourceUrl)
-    : yield* discoverHtmlLinks(sourceUrl);
+    : yield* discoverHtmlLinks(redirectTarget ?? requestedUrl);
   return [...navigationLinks, ...localized.links];
 });
 
 /**
  * Fetches a page, following an in-scope HTML meta refresh to the document it points at.
  *
- * Returns the source together with the URL its relative links must be resolved against.
+ * Returns the source together with the URL its relative links must be resolved against, and the
+ * page an HTTP redirect of the original request led to, if any. A meta refresh keeps the requested
+ * page as the archive page.
  */
 const fetchPageSource = Effect.fnUntraced(function* (crawl: SiteCrawl, url: URL) {
   const source = yield* fetchDocument(url);
+  const redirectTarget = redirectedPage(url, source);
+  const sourceUrl = linkBase(url, source);
   if (source.strategy !== 'html-conversion') {
-    return { source, sourceUrl: url };
+    return { source, sourceUrl, redirectTarget };
   }
 
-  const refreshTarget = htmlRefreshTarget(source.body, url);
+  const refreshTarget = htmlRefreshTarget(source.body, sourceUrl);
   if (
     !refreshTarget ||
-    refreshTarget.href === url.href ||
+    refreshTarget.href === sourceUrl.href ||
     !isInScope(refreshTarget, crawl.startUrl, crawl.scopePath)
   ) {
-    return { source, sourceUrl: url };
+    return { source, sourceUrl, redirectTarget };
   }
 
-  return { source: yield* fetchDocument(refreshTarget), sourceUrl: refreshTarget };
+  const refreshed = yield* fetchDocument(refreshTarget);
+  return {
+    source: refreshed,
+    sourceUrl: linkBase(refreshTarget, refreshed),
+    redirectTarget,
+  };
 });
+
+/**
+ * Returns the URL relative links in `source` resolve against: the URL that served it after a
+ * redirect, otherwise the page URL itself.
+ */
+const linkBase = (url: URL, source: DocumentSource): URL =>
+  redirectedPage(url, source) ? source.url : url;
+
+/**
+ * Returns the page an HTTP redirect led to when `source` was served from a URL other than the one
+ * probed for `url`, or `undefined` when it was not redirected.
+ *
+ * A `.md` probe that was redirected maps back to the page it represents by dropping the suffix.
+ */
+const redirectedPage = (url: URL, source: DocumentSource): URL | undefined => {
+  const probe = source.strategy === 'markdown-suffix' ? markdownSuffixUrl(url) : new URL(url);
+  probe.hash = '';
+  if (source.url.href === probe.href) {
+    return undefined;
+  }
+
+  return source.strategy === 'markdown-suffix' ? new URL(crawlPageKey(source.url)) : source.url;
+};
 
 /**
  * Downloads the media one page references.
