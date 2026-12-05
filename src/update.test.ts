@@ -10,7 +10,12 @@ import { afterEach, describe, expect, it } from 'vite-plus/test';
 
 import type { DocumentationDownloadOptions } from './providers.ts';
 
-import { archiveConfigFilename, makeArchiveConfig, writeArchiveConfig } from './config.ts';
+import {
+  archiveConfigFilename,
+  legacyArchiveConfigFilename,
+  makeArchiveConfig,
+  writeArchiveConfig,
+} from './config.ts';
 import { downloadAndConfigure, updateDocumentationArchives } from './update.ts';
 
 const TestLayer = Layer.mergeAll(NodeServices.layer, NodeHttpClient.layerFetch);
@@ -153,16 +158,41 @@ describe('managed archive updates', () => {
         }),
       );
 
+      // Archive with valid docsdown.json but a directory blocking legacy .docsdown.json cleanup.
+      const badLegacyRoot = path.join(outputDirectory, 'bad-legacy');
+      await mkdir(badLegacyRoot);
+      await writeArchiveConfig(
+        badLegacyRoot,
+        makeArchiveConfig({ ...downloadOptions, url: `${server.origin}/docs` }, 'website'),
+      ).pipe(Effect.provide(TestLayer), Effect.runPromise);
+      await mkdir(path.join(badLegacyRoot, legacyArchiveConfigFilename));
+
+      // Legacy-only .docsdown.json archive updates and migrates cleanly.
+      const legacyOnlyRoot = path.join(outputDirectory, 'legacy-only');
+      await mkdir(legacyOnlyRoot);
+      await writeFile(
+        path.join(legacyOnlyRoot, legacyArchiveConfigFilename),
+        JSON.stringify(
+          makeArchiveConfig({ ...downloadOptions, url: `${server.origin}/docs` }, 'website'),
+        ),
+      );
+
       const authenticated = await updateDocumentationArchives({
         outputDirectory,
         githubToken: Redacted.make('runtime-only-token'),
       }).pipe(Effect.provide(TestLayer), Effect.runPromise);
-      expect(authenticated).toMatchObject({ configsFound: 6, archivesUpdated: 1 });
-      expect(authenticated.failures).toHaveLength(5);
+      expect(authenticated).toMatchObject({ configsFound: 8, archivesUpdated: 2 });
+      expect(authenticated.failures).toHaveLength(6);
       expect(authenticated.failures).toContainEqual({
         configPath: path.join(unparseableRoot, archiveConfigFilename),
         message: 'GitHub URLs must include an owner and repository',
       });
+      expect(authenticated.failures.map((failure) => failure.message).join('\n')).toContain(
+        'must be a regular file',
+      );
+      await expect(
+        readFile(path.join(badLegacyRoot, 'content', 'docs.md'), 'utf8'),
+      ).rejects.toMatchObject({ code: 'ENOENT' });
       expect(authenticated.failures.map((failure) => failure.message).join('\n')).toContain(
         '1 cleanup failure(s)',
       );

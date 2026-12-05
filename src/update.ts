@@ -8,9 +8,11 @@ import type { DocumentationDownloadOptions } from './providers.ts';
 
 import { acquireArchiveLock } from './archive-lock.ts';
 import {
+  archiveConfigFilename,
   decodeArchiveConfig,
   discoverArchiveConfigs,
   makeArchiveConfig,
+  verifyLegacyConfigEntry,
   writeArchiveConfig,
 } from './config.ts';
 import { omitUndefined } from './omit-undefined.ts';
@@ -96,21 +98,22 @@ export const downloadAndConfigure = Effect.fn('downloadAndConfigure')(function* 
 });
 
 /**
- * Acquires the archive lock, re-reads the verified configuration inside the lock, and refreshes one
- * archive without racing concurrent downloads or updates.
+ * Acquires the archive lock, re-reads the verified configuration inside the lock, validates any
+ * legacy `.docsdown.json` entry before writing, and refreshes one archive without racing concurrent
+ * downloads or updates.
  */
-const updateLockedArchive = (
-  searchRoot: string,
-  configPath: string,
-  options: UpdateDocumentationOptions,
-) =>
+const updateLockedArchive = (configPath: string, options: UpdateDocumentationOptions) =>
   Effect.scoped(
     Effect.gen(function* () {
       const archiveDirectory = path.dirname(configPath);
-      yield* acquireArchiveLock(searchRoot, archiveDirectory);
+      yield* acquireArchiveLock(archiveDirectory);
       const boundary = yield* makeOutputBoundary(archiveDirectory);
       const source = yield* boundary.readFileString(configPath);
       const config = yield* decodeArchiveConfig(source);
+      if (path.basename(configPath) === archiveConfigFilename) {
+        yield* verifyLegacyConfigEntry(boundary, archiveDirectory);
+      }
+
       return yield* downloadAndConfigure(optionsFromConfig(config, configPath, options));
     }),
   );
@@ -135,9 +138,7 @@ export const updateDocumentationArchives = Effect.fn('updateDocumentationArchive
       continue;
     }
 
-    const result = yield* Effect.result(
-      updateLockedArchive(options.outputDirectory, entry.path, options),
-    );
+    const result = yield* Effect.result(updateLockedArchive(entry.path, options));
     if (Result.isFailure(result)) {
       failures.push({ configPath: entry.path, message: result.failure.message });
       continue;

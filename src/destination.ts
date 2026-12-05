@@ -13,6 +13,7 @@ import {
   archiveConfigFilename,
   decodeArchiveConfig,
   legacyArchiveConfigFilename,
+  verifyLegacyConfigEntry,
 } from './config.ts';
 import { InvalidOptionsError, parseInput } from './errors.ts';
 import { makeOutputBoundary } from './output-boundary.ts';
@@ -340,31 +341,6 @@ const readVerifiedConfig = (
   );
 
 /**
- * Verifies that a legacy `.docsdown.json` entry is absent or a regular file inside the boundary so
- * post-download migration cleanup cannot fail on a redirected symlink or directory.
- */
-const verifyLegacyEntry = (
-  fileSystem: FileSystem.FileSystem,
-  collectionBoundary: OutputBoundary,
-  legacyPath: string,
-): Effect.Effect<void, InvalidOptionsError> =>
-  Effect.gen(function* () {
-    const verified = yield* collectionBoundary.resolveFile(legacyPath);
-    const info = yield* lstatIfPresent(fileSystem, verified);
-    if (info !== undefined && info.type !== 'File') {
-      return yield* invalidOptions(`Archive configuration ${legacyPath} must be a regular file`);
-    }
-
-    return yield* Effect.void;
-  }).pipe(
-    Effect.mapError((error) =>
-      invalidOptions(
-        `Existing archive at ${path.dirname(legacyPath)} cannot be reused (${error.message}); pass --name or --output to use a different directory`,
-      ),
-    ),
-  );
-
-/**
  * Reads an existing primary or legacy configuration inside a verified collection archive directory.
  *
  * When a primary `docsdown.json` exists, the legacy `.docsdown.json` path is still validated
@@ -374,20 +350,29 @@ const readExistingArchive = (
   fileSystem: FileSystem.FileSystem,
   collectionBoundary: OutputBoundary,
   archiveDirectory: string,
-): Effect.Effect<ArchiveConfig | undefined, InvalidOptionsError> =>
+): Effect.Effect<ArchiveConfig | undefined, InvalidOptionsError, FileSystem.FileSystem> =>
   Effect.gen(function* () {
-    const legacyPath = path.join(archiveDirectory, legacyArchiveConfigFilename);
     const primary = yield* readVerifiedConfig(
       fileSystem,
       collectionBoundary,
       path.join(archiveDirectory, archiveConfigFilename),
     );
     if (primary !== undefined) {
-      yield* verifyLegacyEntry(fileSystem, collectionBoundary, legacyPath);
+      yield* verifyLegacyConfigEntry(collectionBoundary, archiveDirectory).pipe(
+        Effect.mapError((error) =>
+          invalidOptions(
+            `Existing archive at ${archiveDirectory} cannot be reused (${error.message}); pass --name or --output to use a different directory`,
+          ),
+        ),
+      );
       return primary;
     }
 
-    return yield* readVerifiedConfig(fileSystem, collectionBoundary, legacyPath);
+    return yield* readVerifiedConfig(
+      fileSystem,
+      collectionBoundary,
+      path.join(archiveDirectory, legacyArchiveConfigFilename),
+    );
   });
 
 /**
@@ -398,13 +383,8 @@ const ensureNoSourceCollision = (
   collectionBoundary: OutputBoundary,
   archiveDirectory: string,
   incomingUrl: string,
-): Effect.Effect<void, InvalidOptionsError> =>
+): Effect.Effect<void, InvalidOptionsError, FileSystem.FileSystem> =>
   Effect.gen(function* () {
-    const exists = yield* verifyCollectionChild(fileSystem, collectionBoundary, archiveDirectory);
-    if (!exists) {
-      return yield* Effect.void;
-    }
-
     const existing = yield* readExistingArchive(fileSystem, collectionBoundary, archiveDirectory);
     if (
       existing !== undefined &&
@@ -421,9 +401,10 @@ const ensureNoSourceCollision = (
 /**
  * Resolves and reserves the exact archive destination for `docsdown <url>`.
  *
- * For `--local` and `--global`, this establishes a collection boundary, acquires an exclusive
- * cross-process lock held until the enclosing `Scope` closes, rejects redirected child symlinks,
- * and checks archive ownership through the boundary before any download writes begin.
+ * Every mode (`--local`, `--global`, and `--output`) acquires the archive's exclusive
+ * `.docsdown.lock` file held until the enclosing `Scope` closes. Collection modes additionally
+ * verify the child inside the collection boundary before locking and check archive ownership
+ * through the boundary before any download writes begin.
  */
 export const acquireDownloadDestination = (
   request: DownloadDestinationRequest,
@@ -441,6 +422,7 @@ export const acquireDownloadDestination = (
       }
 
       const outputDirectory = yield* expandHomePath(selection.outputDirectory, env);
+      yield* acquireArchiveLock(outputDirectory);
       return { scope: 'custom', outputDirectory };
     }
 
@@ -457,7 +439,8 @@ export const acquireDownloadDestination = (
     );
     const outputDirectory = path.join(collectionRoot, archiveName);
     const fileSystem = yield* FileSystem.FileSystem;
-    yield* acquireArchiveLock(collectionRoot, outputDirectory);
+    yield* verifyCollectionChild(fileSystem, collectionBoundary, outputDirectory);
+    yield* acquireArchiveLock(outputDirectory);
     yield* ensureNoSourceCollision(fileSystem, collectionBoundary, outputDirectory, request.url);
     return { scope: selection.scope, outputDirectory };
   });

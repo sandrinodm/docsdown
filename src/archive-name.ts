@@ -2,7 +2,6 @@ import { Effect } from 'effect';
 
 import type { ProviderKind } from './providers.ts';
 
-import { ARCHIVE_LOCKS_DIRECTORY } from './archive-lock.ts';
 import { InvalidOptionsError, parseInput } from './errors.ts';
 import { parseGitHubUrl } from './github-snapshot.ts';
 import { normalizeUrl, sanitizeSegment, scopePathFor, shortHash } from './paths.ts';
@@ -42,11 +41,6 @@ const WINDOWS_RESERVED_NAME_PATTERN =
   /^(?:con|prn|aux|nul|(?:com|lpt)[1-9\u00b9\u00b2\u00b3])(?:\..*)?$/i;
 
 /**
- * Collection-reserved names used for internal docsdown bookkeeping.
- */
-const RESERVED_COLLECTION_NAMES: ReadonlySet<string> = new Set([ARCHIVE_LOCKS_DIRECTORY]);
-
-/**
  * Trailing hyphens, dots, or spaces trimmed from derived archive slugs.
  */
 const TRAILING_SLUG_TRIM_PATTERN = /[-. ]+$/;
@@ -67,7 +61,6 @@ const invalidName = (message: string): InvalidOptionsError => new InvalidOptions
 const isPortableArchiveName = (value: string): boolean =>
   value.length > 0 &&
   value.length <= MAX_ARCHIVE_NAME_LENGTH &&
-  !RESERVED_COLLECTION_NAMES.has(value.toLowerCase()) &&
   !DOT_ONLY_NAME_PATTERN.test(value) &&
   !INVALID_ARCHIVE_NAME_PATTERN.test(value) &&
   !TRAILING_DOT_OR_SPACE_PATTERN.test(value) &&

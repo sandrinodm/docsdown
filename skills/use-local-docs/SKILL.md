@@ -20,10 +20,17 @@ Each entry reports `name`, `scope` (`local`, `global`, or `custom`), `path`, `co
 When `docsdown` is not on `PATH` or archives live in a custom location, fall back to the project's documented directory or discover `docsdown.json` and legacy `.docsdown.json` files directly across the project tree (including hidden directories such as `.docs`) and `~/.docsdown` when it exists:
 
 ```sh
-rg --files --hidden --no-ignore \
-  -g 'docsdown.json' -g '.docsdown.json' \
-  -g '!**/node_modules/**' -g '!**/.git/**' \
-  . $([ -d ~/.docsdown ] && printf '%s' ~/.docsdown)
+if [ -d "$HOME/.docsdown" ]; then
+  rg --files --hidden --no-ignore \
+    -g 'docsdown.json' -g '.docsdown.json' \
+    -g '!**/node_modules/**' -g '!**/.git/**' \
+    . "$HOME/.docsdown"
+else
+  rg --files --hidden --no-ignore \
+    -g 'docsdown.json' -g '.docsdown.json' \
+    -g '!**/node_modules/**' -g '!**/.git/**' \
+    .
+fi
 ```
 
 Ignore any match inside an already-identified archive's generated `content/` or `media/` directory (keep top-level archives even if an archive itself is named `content` or `media`, such as `.docs/content/docsdown.json`).

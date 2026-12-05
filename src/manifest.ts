@@ -4,6 +4,7 @@ import * as path from 'node:path';
 
 import type { OutputBoundary } from './output-boundary.ts';
 
+import { ARCHIVE_LOCK_FILENAME } from './archive-lock.ts';
 import { archiveConfigFilename, legacyArchiveConfigFilename } from './config.ts';
 import { encodeIndentedJsonFile } from './json-text.ts';
 import { makeOutputBoundary } from './output-boundary.ts';
@@ -201,6 +202,7 @@ const bookkeepingFilenames: ReadonlySet<string> = new Set([
   manifestFilename,
   archiveConfigFilename,
   legacyArchiveConfigFilename,
+  ARCHIVE_LOCK_FILENAME,
 ]);
 
 /**

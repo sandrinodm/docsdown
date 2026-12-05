@@ -5,7 +5,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vite-plus/test';
 
-import { acquireArchiveLock, ARCHIVE_LOCKS_DIRECTORY } from './archive-lock.ts';
+import { acquireArchiveLock } from './archive-lock.ts';
 import { deriveArchiveName, validateArchiveName } from './archive-name.ts';
 import {
   archiveConfigFilename,
@@ -158,7 +158,6 @@ describe('archive name derivation and validation', () => {
       'COM\u00b9',
       'LPT\u00b2.txt',
       'com\u00b3',
-      ARCHIVE_LOCKS_DIRECTORY,
       'bad\u0001name',
       'a'.repeat(81),
     ];
@@ -448,7 +447,7 @@ describe('download, update, and list destination resolution', () => {
         ),
       ),
     );
-    expect(danglingDirResult.message).toContain('not a regular directory');
+    expect(danglingDirResult.message).toMatch(/not a regular directory|not safe/);
 
     // Regular file occupying archive destination is rejected.
     await writeFile(path.join(localRoot, 'regular-file'), 'occupied');
@@ -548,6 +547,47 @@ describe('download, update, and list destination resolution', () => {
       ),
     );
     expect(badLegacyResult.message).toContain('regular file');
+
+    // Valid primary config also rejects a symlinked legacy .docsdown.json pointing outside.
+    const primarySymlinkLegacy = path.join(localRoot, 'primary-symlink-legacy');
+    await mkdir(primarySymlinkLegacy, { recursive: true });
+    await run(
+      writeArchiveConfig(
+        primarySymlinkLegacy,
+        makeArchiveConfig(
+          {
+            url: 'https://orpc.unnoq.com/docs',
+            outputDirectory: primarySymlinkLegacy,
+            concurrency: 2,
+            maxMediaBytes: 1024,
+            singlePage: false,
+            keepStale: false,
+            verbose: false,
+            provider: 'website',
+          },
+          'website',
+        ),
+      ),
+    );
+    await symlink(
+      path.join(outside, 'external-config.json'),
+      path.join(primarySymlinkLegacy, legacyArchiveConfigFilename),
+    );
+    const symlinkLegacyResult = await runFailure(
+      Effect.scoped(
+        acquireDownloadDestination(
+          {
+            url: 'https://orpc.unnoq.com/docs',
+            provider: 'auto',
+            local: true,
+            global: false,
+            name: 'primary-symlink-legacy',
+          },
+          env,
+        ),
+      ),
+    );
+    expect(symlinkLegacyResult.message).toContain('cannot be reused');
 
     // Unusable collection root (regular file at `.docs`) maps boundary error cleanly.
     const badCwd = await makeTempDir('docsdown-bad-root-');
@@ -660,14 +700,11 @@ describe('download, update, and list destination resolution', () => {
       outputDirectory: path.join(cwd, LOCAL_DOCS_DIRECTORY, 'foo'),
     });
 
-    // Non-contention lock errors (such as a file blocking `.docsdown-locks`) report distinctly.
+    // Non-contention lock errors (such as a file blocking the archive root) report distinctly.
     const brokenLocksCwd = await makeTempDir('docsdown-lock-broken-');
-    const brokenLocalRoot = path.join(brokenLocksCwd, LOCAL_DOCS_DIRECTORY);
-    await mkdir(brokenLocalRoot, { recursive: true });
-    await writeFile(path.join(brokenLocalRoot, ARCHIVE_LOCKS_DIRECTORY), 'not-a-dir');
-    const brokenLockError = await runFailure(
-      Effect.scoped(acquireArchiveLock(brokenLocalRoot, path.join(brokenLocalRoot, 'demo'))),
-    );
+    const blockingFile = path.join(brokenLocksCwd, 'not-a-dir');
+    await writeFile(blockingFile, 'not-a-dir');
+    const brokenLockError = await runFailure(Effect.scoped(acquireArchiveLock(blockingFile)));
     expect(brokenLockError.message).toContain('Unable to acquire lock');
   });
 

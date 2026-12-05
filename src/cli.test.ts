@@ -368,9 +368,23 @@ describe('CLI migration compatibility', () => {
           );
           await secondAlphaStarted.promise;
 
+          const archiveDir = path.join(home, '.docsdown', 'shared-race');
           await expect(runCliIsolated(workspace, home, 'update', '--global')).rejects.toMatchObject(
             { code: 1 },
           );
+          await expect(
+            runCliIsolated(workspace, home, 'update', '--output', archiveDir),
+          ).rejects.toMatchObject({ code: 1 });
+          await expect(
+            runCliIsolated(
+              workspace,
+              home,
+              `http://127.0.0.1:${address.port}/alpha`,
+              '--output',
+              archiveDir,
+              '--single-page',
+            ),
+          ).rejects.toMatchObject({ code: 1 });
 
           releaseSecondAlpha.resolve();
           const refreshed = await directRefresh;

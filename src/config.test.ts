@@ -1,5 +1,5 @@
 import { NodeServices } from '@effect/platform-node';
-import { Effect, Redacted } from 'effect';
+import { Effect, FileSystem, Layer, Redacted } from 'effect';
 import { link, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
@@ -97,6 +97,42 @@ describe('archive update configuration', () => {
       'Invalid configuration',
     );
     await expect(run(discoverArchiveConfigs(path.join(root, 'missing')))).resolves.toEqual([]);
+  });
+
+  it('skips transient entries that vanish between readDirectory and lstat', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'docsdown-config-transient-'));
+    temporaryDirectories.push(root);
+    const archiveRoot = path.join(root, 'docs');
+    await mkdir(archiveRoot, { recursive: true });
+    const config = makeArchiveConfig(options, 'website');
+    await run(writeArchiveConfig(archiveRoot, config));
+
+    const transientLayer = Layer.effect(
+      FileSystem.FileSystem,
+      Effect.gen(function* () {
+        const base = yield* FileSystem.FileSystem;
+        return {
+          ...base,
+          readDirectory: (directory: string) =>
+            base
+              .readDirectory(directory)
+              .pipe(
+                Effect.map((entries) =>
+                  path.resolve(directory) === path.resolve(archiveRoot)
+                    ? [...entries, '.docsdown-transient.tmp']
+                    : entries,
+                ),
+              ),
+        };
+      }),
+    ).pipe(Layer.provide(NodeServices.layer));
+    const discovered = await discoverArchiveConfigs(root).pipe(
+      Effect.provide(transientLayer),
+      Effect.runPromise,
+    );
+    expect(discovered).toEqual([
+      { ok: true, path: path.join(archiveRoot, archiveConfigFilename), config },
+    ]);
   });
 
   it('does not overwrite a configuration target outside the archive through a hard link', async () => {
