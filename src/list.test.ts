@@ -1,6 +1,6 @@
 import { NodeServices } from '@effect/platform-node';
 import { Effect, Schema } from 'effect';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vite-plus/test';
@@ -62,8 +62,9 @@ describe('archive listing and formatting', () => {
     expect(Schema.decodeSync(Schema.fromJsonString(JsonObject))(encoded)).toEqual(summary);
   });
 
-  it('lists archives across scopes with sync metadata, sorting, missing manifests, and invalid configs', async () => {
+  it('distinguishes missing, corrupt, redirected, and cleanup-failure manifests across scopes', async () => {
     const root = await makeTempDir('docsdown-list-multi-');
+    const outside = await makeTempDir('docsdown-list-outside-');
     const localRoot = path.join(root, '.docs');
     const globalRoot = path.join(root, '.docsdown');
     const customRoot = path.join(root, 'custom');
@@ -74,7 +75,9 @@ describe('archive listing and formatting', () => {
     const localDuplicateB = path.join(localRoot, 'group-b', 'shared');
     const localBroken = path.join(localRoot, 'broken');
     const globalArchive = path.join(globalRoot, 'p-map');
+    const globalRedirected = path.join(globalRoot, 'redirected');
     const customArchive = path.join(customRoot, 'legacy-manifest');
+    const customCleanupOnly = path.join(customRoot, 'cleanup-partial');
     await Promise.all(
       [
         localAlpha,
@@ -83,7 +86,9 @@ describe('archive listing and formatting', () => {
         localDuplicateB,
         localBroken,
         globalArchive,
+        globalRedirected,
         customArchive,
+        customCleanupOnly,
       ].map((dir) => mkdir(dir, { recursive: true })),
     );
 
@@ -115,6 +120,14 @@ describe('archive listing and formatting', () => {
     await writeConfig(globalArchive, 'https://github.com/sindresorhus/p-map', 'github');
     await writeFile(path.join(globalArchive, 'manifest.json'), '{not-json');
 
+    // Global archive with manifest symlink pointing outside archive boundary.
+    await writeConfig(globalRedirected, 'https://redirected.example/docs', 'website');
+    await writeFile(path.join(outside, 'manifest.json'), '{}');
+    await symlink(
+      path.join(outside, 'manifest.json'),
+      path.join(globalRedirected, 'manifest.json'),
+    );
+
     // Custom archive with legacy manifest (no indexesDownloaded), partial, truncated, with failures.
     await writeConfig(customArchive, 'https://legacy.example/docs', 'website');
     await writeFile(
@@ -126,6 +139,24 @@ describe('archive listing and formatting', () => {
         mediaDownloaded: 1,
         truncated: true,
         failures: [{ url: 'https://legacy.example/docs/fail', message: 'HTTP 500' }],
+      }),
+    );
+
+    // Custom archive whose partial status came solely from stale-file cleanup failures.
+    await writeConfig(customCleanupOnly, 'https://cleanup.example/docs', 'website');
+    await writeFile(
+      path.join(customCleanupOnly, 'manifest.json'),
+      JSON.stringify({
+        status: 'partial',
+        downloadedAt: '2026-12-04T09:00:00.000Z',
+        pagesDownloaded: 4,
+        indexesDownloaded: 0,
+        mediaDownloaded: 0,
+        truncated: false,
+        failures: [],
+        cleanup: {
+          failures: [{ path: 'content/old.md', message: 'EACCES' }],
+        },
       }),
     );
 
@@ -147,6 +178,8 @@ describe('archive listing and formatting', () => {
       'local:shared:group-a',
       'local:shared:group-b',
       'global:p-map:.docsdown',
+      'global:redirected:.docsdown',
+      'custom:cleanup-partial:custom',
       'custom:legacy-manifest:custom',
     ]);
 
@@ -183,10 +216,26 @@ describe('archive listing and formatting', () => {
       name: 'p-map',
       scope: 'global',
       provider: 'github',
-      status: 'missing-manifest',
+      status: 'invalid-manifest',
+      lastSyncedAt: null,
     });
 
     expect(summary.archives[5]).toMatchObject({
+      name: 'redirected',
+      scope: 'global',
+      status: 'invalid-manifest',
+      lastSyncedAt: null,
+    });
+
+    expect(summary.archives[6]).toMatchObject({
+      name: 'cleanup-partial',
+      scope: 'custom',
+      status: 'partial',
+      truncated: false,
+      failures: 1,
+    });
+
+    expect(summary.archives[7]).toMatchObject({
       name: 'legacy-manifest',
       scope: 'custom',
       status: 'partial',
@@ -209,7 +258,8 @@ describe('archive listing and formatting', () => {
     expect(formatted).toContain(
       '2026-12-05T10:00:00.000Z (success, 12 page(s), 2 index(es), 3 media)',
     );
-    expect(formatted).toContain('Last synced: never (manifest missing)');
+    expect(formatted).toContain('Last synced: unknown (manifest missing)');
+    expect(formatted).toContain('Last synced: unknown (manifest invalid or unreadable)');
     expect(formatted).toContain(
       'partial, 5 page(s), 0 index(es), 1 media, truncated, 1 failure(s)',
     );
@@ -218,5 +268,51 @@ describe('archive listing and formatting', () => {
 
     const validOnly = formatArchiveList({ ...summary, invalid: [] });
     expect(validOnly).not.toContain('Invalid configurations:');
+  });
+
+  it('escapes newlines and terminal control characters in human output while preserving JSON', async () => {
+    const summary = {
+      schemaVersion: 1 as const,
+      archives: [
+        {
+          name: 'escape-test',
+          scope: 'local' as const,
+          path: '/tmp/.docs/escape-test',
+          contentPath: '/tmp/.docs/escape-test/content',
+          configPath: '/tmp/.docs/escape-test/docsdown.json',
+          manifestPath: '/tmp/.docs/escape-test/manifest.json',
+          source: 'https://example.com/docs\nFake: line\r\t\u001b[31mred',
+          provider: 'website' as const,
+          lastSyncedAt: '2026-12-05T10:00:00.000Z\nInjected',
+          status: 'success' as const,
+          pagesDownloaded: 1,
+          indexesDownloaded: 0,
+          mediaDownloaded: 0,
+          truncated: false,
+          failures: 0,
+        },
+      ],
+      invalid: [
+        {
+          scope: 'local' as const,
+          configPath: '/tmp/.docs/bad/docsdown.json',
+          message: 'bad\nline\u001b[0m',
+        },
+      ],
+    };
+    const formatted = formatArchiveList(summary);
+    const lines = formatted.split('\n');
+    expect(lines).toHaveLength(8);
+    expect(lines[3]).toBe(
+      String.raw`  Source: https://example.com/docs\nFake: line\r\t\x1b[31mred (website)`,
+    );
+    expect(lines[4]).toBe(
+      String.raw`  Last synced: 2026-12-05T10:00:00.000Z\nInjected (success, 1 page(s), 0 index(es), 0 media)`,
+    );
+    expect(lines[7]).toBe(String.raw`  [local] /tmp/.docs/bad/docsdown.json: bad\nline\x1b[0m`);
+    expect(formatted).not.toContain('\u001b');
+
+    const encoded = await run(encodeArchiveListJson(summary));
+    expect(Schema.decodeSync(Schema.fromJsonString(JsonObject))(encoded)).toEqual(summary);
   });
 });

@@ -8,9 +8,9 @@ import type { UpdateDocumentationSummary } from './update.ts';
 
 import { archiveConfigFilename } from './config.ts';
 import {
+  acquireDownloadDestination,
   GLOBAL_DOCS_DIRECTORY,
   LOCAL_DOCS_DIRECTORY,
-  resolveDownloadDestination,
   resolveListTargets,
   resolveUpdateDestination,
 } from './destination.ts';
@@ -289,35 +289,37 @@ const downloadCommand = Command.make('docsdown', {
       provider,
       include,
     }) =>
-      Effect.gen(function* () {
-        const destination = yield* resolveDownloadDestination({
-          url,
-          provider,
-          local,
-          global,
-          ...omitUndefined({
-            outputDirectory: Option.getOrUndefined(outputDirectory),
-            name: Option.getOrUndefined(name),
-          }),
-        });
-        const token = yield* githubToken;
-        const summary = yield* downloadAndConfigure({
-          url,
-          outputDirectory: destination.outputDirectory,
-          concurrency,
-          maxMediaBytes: maxMediaMb * BYTES_PER_MEGABYTE,
-          singlePage,
-          keepStale,
-          verbose,
-          provider,
-          githubPaths: include,
-          ...omitUndefined({ maxPages: Option.getOrUndefined(maxPages), githubToken: token }),
-        });
-        yield* printDownloadSummary(summary);
-      }).pipe(asUserError),
+      Effect.scoped(
+        Effect.gen(function* () {
+          const destination = yield* acquireDownloadDestination({
+            url,
+            provider,
+            local,
+            global,
+            ...omitUndefined({
+              outputDirectory: Option.getOrUndefined(outputDirectory),
+              name: Option.getOrUndefined(name),
+            }),
+          });
+          const token = yield* githubToken;
+          const summary = yield* downloadAndConfigure({
+            url,
+            outputDirectory: destination.outputDirectory,
+            concurrency,
+            maxMediaBytes: maxMediaMb * BYTES_PER_MEGABYTE,
+            singlePage,
+            keepStale,
+            verbose,
+            provider,
+            githubPaths: include,
+            ...omitUndefined({ maxPages: Option.getOrUndefined(maxPages), githubToken: token }),
+          });
+          yield* printDownloadSummary(summary);
+        }),
+      ).pipe(asUserError),
   ),
   Command.withDescription(
-    'Download a documentation path as local Markdown, preferring native Markdown and preserving media.',
+    'Download a documentation path as local Markdown, preferring native Markdown and preserving media. Choose one of --local, --global, or --output <directory>.',
   ),
 );
 
@@ -378,7 +380,7 @@ const listCommand = Command.make(
     }).pipe(asUserError),
 ).pipe(
   Command.withDescription(
-    'List installed documentation archives, paths, and last sync status across local and global folders',
+    'List installed documentation archives, paths, and last sync status across local and global folders (or one custom --output directory; --output cannot be combined with --local or --global)',
   ),
 );
 

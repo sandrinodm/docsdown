@@ -201,7 +201,7 @@ const ArchiveConfigSchema = Schema.Struct({
 /**
  * Parses and validates one untrusted configuration source.
  */
-const decodeArchiveConfig = (source: string) =>
+export const decodeArchiveConfig = (source: string) =>
   Effect.gen(function* () {
     const json = yield* Schema.decodeEffect(IndentedJsonText)(source).pipe(
       Effect.mapError(

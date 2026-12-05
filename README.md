@@ -88,7 +88,7 @@ Documentation is often optimized for browsers, not for local search, editor navi
 - **Website and GitHub providers:** Crawls documentation sites or reads Markdown and MDX directly from repositories.
 - **Offline navigation:** Rewrites links between downloaded pages and localizes referenced media.
 - **Focused archives:** Downloads one page, one GitHub folder, or several selected repository folders.
-- **Repeatable updates:** Writes `docsdown.json` automatically and refreshes every configured archive with `docsdown update`.
+- **Repeatable updates:** Writes `docsdown.json` automatically and refreshes every configured archive with `docsdown update --local`, `--global`, or `--output`.
 - **Auditable output:** Records page titles, source URLs, strategies, failures, and file digests in `manifest.json`.
 - **Conservative cleanup:** Removes stale generated files only after a complete run and preserves locally edited files.
 
@@ -114,7 +114,8 @@ docsdown <url> --global
 ```text
 docsdown <url> (--local | --global | --output <directory>) [options]
 docsdown update (--local | --global | --output <directory>)
-docsdown list [--local] [--global] [--output <directory>] [--json]
+docsdown list [--local] [--global] [--json]
+docsdown list --output <directory> [--json]
 ```
 
 The examples below use `pnpx`.
@@ -319,6 +320,8 @@ pnpx docsdown update --global
 pnpx docsdown update --output ./reference
 ```
 
+> Upgrading from v0.4 or earlier? Pass `docsdown update --output ./docs` to refresh archives stored under the old default `./docs` directory (`--local` searches `./.docs`).
+
 Configuration files are discovered recursively. Archives update sequentially so their individual concurrency limits do not multiply unexpectedly. Invalid configs and failed or partial downloads are reported after every other archive has been attempted, and the command exits unsuccessfully when any update remains incomplete.
 
 Private repositories still require a runtime token:
@@ -468,7 +471,7 @@ The Effect CLI runtime also supplies `--help`, `--version`, shell completions, l
 
 ## Security
 
-Remote documentation is treated as untrusted input: page URLs, repository paths, media references, and manifest records cannot write outside the directory passed to `--output`. See [docs/internals.md](docs/internals.md#filesystem-safety) for the full filesystem boundary.
+Remote documentation is treated as untrusted input: page URLs, repository paths, media references, and manifest records cannot write outside the resolved archive destination (`--local`, `--global`, or `--output`). See [docs/internals.md](docs/internals.md#filesystem-safety) for the full filesystem boundary.
 
 Please report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 

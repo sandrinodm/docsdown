@@ -76,6 +76,11 @@ Every filesystem mutation passes through one canonical output boundary:
 - `docsdown update` ignores `docsdown.json` files inside an archive's `content/` and `media/` trees, so downloaded content can never act as an update configuration.
 - Malformed percent-encoding in remote links is tolerated; it cannot abort a run.
 
-The resolved archive directory — whether under `--local` (`./.docs/<name>`), `--global` (`~/.docsdown/<name>`), or `--output <directory>` — is the trust anchor. If that path is itself a symlink, its canonical target becomes the archive root. For `--local` and `--global`, derived archive names are sanitized to a single lowercase path segment (bounded to 80 characters with a hash suffix when truncated), explicit `--name` values reject path separators, dot-only names, and control characters, and a collision guard refuses to write into a subfolder whose existing `docsdown.json` belongs to a different source URL. The boundary protects against remote path input and pre-existing redirected paths. As with other portable filesystem tools, the output tree should not be concurrently mutated by an untrusted local process while a run is in progress.
+Trust anchors depend on the chosen destination mode:
+
+- **Custom (`--output <directory>`):** The user-supplied path is the trust anchor. If that path is itself a symlink, its canonical target becomes the archive root.
+- **Collections (`--local` `./.docs` and `--global` `~/.docsdown`):** The collection root is the trust anchor (if the collection root itself is a symlink, its canonical target becomes the collection root). Every archive child beneath it must be a portable single path segment (at most 80 characters, rejecting path separators, reserved characters, dot-only names, trailing dots/spaces, and Windows device names; derived slugs are transformed safely into portable names). Pre-existing symlinked or non-directory children are rejected, existing `docsdown.json` / `.docsdown.json` files are read strictly through the verified collection boundary (rejecting symlinked or non-file configs) to guard against overwriting a different source URL, and an exclusive per-archive lock file reserves the destination across concurrent processes until the download finishes.
+
+The boundary protects against remote path input and pre-existing redirected paths. As with other portable filesystem tools, the output tree should not be concurrently mutated by an untrusted local process while a run is in progress.
 
 Please report vulnerabilities privately as described in [SECURITY.md](../SECURITY.md).

@@ -25,7 +25,7 @@ const ListOutputSchema = Schema.fromJsonString(
         source: Schema.String,
         provider: Schema.Literals(['website', 'github']),
         lastSyncedAt: Schema.NullOr(Schema.String),
-        status: Schema.Literals(['success', 'partial', 'missing-manifest']),
+        status: Schema.Literals(['success', 'partial', 'missing-manifest', 'invalid-manifest']),
         pagesDownloaded: Schema.NullOr(Schema.Finite),
         failures: Schema.NullOr(Schema.Finite),
       }),
@@ -259,8 +259,101 @@ describe('CLI migration compatibility', () => {
         const listedText = await runCliIsolated(workspace, home, 'list', '--global');
         expect(listedText.stdout).toContain('[global] demo-docs');
         expect(listedText.stdout).toContain('Last synced:');
+
+        const rootHelp = await runCli('--help');
+        expect(rootHelp.stdout).toContain('Choose one of --local, --global, or --output');
+
+        const listHelp = await runCli('list', '--help');
+        expect(listHelp.stdout).toContain('--output cannot be combined with --local or --global');
       } finally {
         await server.close();
+      }
+    },
+  );
+
+  it(
+    'prevents concurrent processes from writing different sources into the same collection folder',
+    { timeout: 20_000 },
+    async () => {
+      const workspace = await mkdtemp(path.join(tmpdir(), 'docsdown-cli-race-cwd-'));
+      const home = await mkdtemp(path.join(tmpdir(), 'docsdown-cli-race-home-'));
+      temporaryDirectories.push(workspace, home);
+
+      const alphaStarted = Promise.withResolvers<void>();
+      const releaseAlpha = Promise.withResolvers<void>();
+      const server = createServer((request, response) => {
+        if (request.url === '/alpha.md') {
+          alphaStarted.resolve();
+          void releaseAlpha.promise.then(() => {
+            response.writeHead(200, { 'content-type': 'text/markdown' });
+            return response.end('# Alpha\n');
+          });
+          return;
+        }
+
+        if (request.url === '/beta.md') {
+          response.writeHead(200, { 'content-type': 'text/markdown' });
+          response.end('# Beta\n');
+          return;
+        }
+
+        response.writeHead(404).end('missing');
+      });
+      await new Promise<void>((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(0, '127.0.0.1', () => {
+          server.off('error', reject);
+          resolve();
+        });
+      });
+      const address = server.address();
+      if (!address || typeof address === 'string') {
+        throw new Error('Missing race fixture address');
+      }
+
+      try {
+        const firstRun = runCliIsolated(
+          workspace,
+          home,
+          `http://127.0.0.1:${address.port}/alpha`,
+          '--global',
+          '--name',
+          'shared-race',
+          '--single-page',
+        );
+        await alphaStarted.promise;
+
+        await expect(
+          runCliIsolated(
+            workspace,
+            home,
+            `http://127.0.0.1:${address.port}/beta`,
+            '--global',
+            '--name',
+            'shared-race',
+            '--single-page',
+          ),
+        ).rejects.toMatchObject({ code: 1 });
+
+        releaseAlpha.resolve();
+        const winner = await firstRun;
+        expect(winner.stdout).toContain('Saved 1 page(s)');
+
+        const archiveDir = path.join(home, '.docsdown', 'shared-race');
+        const config = await readJson(JsonObject, path.join(archiveDir, 'docsdown.json'));
+        expect(config.source).toBe(`http://127.0.0.1:${address.port}/alpha`);
+        await expect(
+          readFile(path.join(archiveDir, 'content', 'alpha.md'), 'utf8'),
+        ).resolves.toContain('# Alpha');
+        await expect(
+          readFile(path.join(archiveDir, 'content', 'beta.md'), 'utf8'),
+        ).rejects.toMatchObject({ code: 'ENOENT' });
+      } finally {
+        releaseAlpha.resolve();
+        server.closeAllConnections();
+        await new Promise<void>((resolve, reject) => {
+          server.close((error) => (error ? reject(error) : resolve()));
+        });
       }
     },
   );

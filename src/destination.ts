@@ -1,14 +1,21 @@
+import type { Scope } from 'effect';
+
 import { Effect, FileSystem } from 'effect';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
 import type { ArchiveConfig } from './config.ts';
-import type { ProviderKind } from './providers.ts';
+import type { OutputBoundary } from './output-boundary.ts';
 
-import { archiveConfigFilename, legacyArchiveConfigFilename, readArchiveConfig } from './config.ts';
+import { deriveArchiveName, validateArchiveName } from './archive-name.ts';
+import {
+  archiveConfigFilename,
+  decodeArchiveConfig,
+  legacyArchiveConfigFilename,
+} from './config.ts';
 import { InvalidOptionsError, parseInput } from './errors.ts';
-import { parseGitHubUrl } from './github-snapshot.ts';
-import { normalizeUrl, sanitizeSegment, scopePathFor, shortHash } from './paths.ts';
+import { makeOutputBoundary } from './output-boundary.ts';
+import { normalizeUrl } from './paths.ts';
 import { selectProvider } from './providers.ts';
 
 /**
@@ -22,30 +29,14 @@ export const LOCAL_DOCS_DIRECTORY = '.docs';
 export const GLOBAL_DOCS_DIRECTORY = '.docsdown';
 
 /**
- * Maximum length of a derived archive folder name before truncating with a stable hash suffix.
+ * Repeated path separators stripped after `~/` or `~\` so tilde expansion never resets to `/`.
  */
-const MAX_ARCHIVE_NAME_LENGTH = 80;
+const LEADING_SEPARATORS_PATTERN = /^[/\\]+/;
 
 /**
- * Leading `www.` host prefix stripped from derived website archive names.
+ * Suffix appended to per-archive lock files inside a collection root during active downloads.
  */
-const WWW_PREFIX_PATTERN = /^www\./i;
-
-/**
- * Path separators and ASCII control characters disallowed in user-supplied archive names.
- */
-// oxlint-disable-next-line eslint/no-control-regex -- Archive directory names cannot contain path separators or ASCII control characters.
-const INVALID_ARCHIVE_NAME_PATTERN = /[/\\\u0000-\u001f]/;
-
-/**
- * Dot-only directory names (`.` or `..`) that would escape or alias the collection root.
- */
-const DOT_ONLY_NAME_PATTERN = /^\.+$/;
-
-/**
- * Trailing hyphens trimmed before appending a truncation hash suffix.
- */
-const TRAILING_HYPHENS_PATTERN = /-+$/;
+const LOCK_FILE_SUFFIX = '.docsdown.lock';
 
 /**
  * Storage scope selected for a download, update, or listing operation.
@@ -138,7 +129,35 @@ export type ListDestinationTarget = {
 };
 
 /**
- * Builds a consistent validation error for destination and archive-name option failures.
+ * Validated exclusive destination selection carrying the custom path when `scope` is `custom`.
+ */
+type ExclusiveScope =
+  | {
+      /**
+       * Project-local `.docs` collection scope.
+       */
+      readonly scope: 'local';
+    }
+  | {
+      /**
+       * User-global `~/.docsdown` collection scope.
+       */
+      readonly scope: 'global';
+    }
+  | {
+      /**
+       * Explicit custom archive directory scope.
+       */
+      readonly scope: 'custom';
+
+      /**
+       * Raw directory path passed to `--output`.
+       */
+      readonly outputDirectory: string;
+    };
+
+/**
+ * Builds a consistent validation error for destination option failures.
  */
 const invalidOptions = (message: string): InvalidOptionsError =>
   new InvalidOptionsError({ message });
@@ -158,28 +177,29 @@ const resolveHomeDirectory = (
 };
 
 /**
- * Resolves a caller-supplied path, expanding a leading `~` or `~/` against the home directory.
+ * Resolves a caller-supplied path, expanding a leading `~` or `~/` against the home directory while
+ * preserving exact non-blank paths (including leading or trailing spaces on POSIX).
  */
 export const expandHomePath = (
   target: string,
   env?: DestinationEnvironment,
 ): Effect.Effect<string, InvalidOptionsError> => {
-  const trimmed = target.trim();
-  if (!trimmed) {
+  if (!target.trim()) {
     return Effect.fail(invalidOptions('--output must be a non-empty directory path'));
   }
 
-  if (trimmed === '~') {
+  if (target === '~') {
     return resolveHomeDirectory(env);
   }
 
-  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+  if (target.startsWith('~/') || target.startsWith('~\\')) {
+    const suffix = target.slice(2).replace(LEADING_SEPARATORS_PATTERN, '');
     return resolveHomeDirectory(env).pipe(
-      Effect.map((home) => path.resolve(home, trimmed.slice(2))),
+      Effect.map((home) => (suffix ? path.resolve(home, suffix) : home)),
     );
   }
 
-  return Effect.succeed(path.resolve(env?.cwd ?? process.cwd(), trimmed));
+  return Effect.succeed(path.resolve(env?.cwd ?? process.cwd(), target));
 };
 
 /**
@@ -197,14 +217,6 @@ export const collectionRootFor = (
     Effect.map((home) => path.join(home, GLOBAL_DOCS_DIRECTORY)),
   );
 };
-
-/**
- * Validated exclusive destination selection carrying the custom path when `scope` is `custom`.
- */
-type ExclusiveScope =
-  | { readonly scope: 'local' }
-  | { readonly scope: 'global' }
-  | { readonly scope: 'custom'; readonly outputDirectory: string };
 
 /**
  * Validates that exactly one destination flag (`--local`, `--global`, or `--output`) was chosen.
@@ -247,76 +259,6 @@ const resolveExclusiveScope = (
 };
 
 /**
- * Validates a user-supplied `--name` value so it stays a single safe directory beneath the
- * collection root.
- */
-export const validateArchiveName = (name: string): Effect.Effect<string, InvalidOptionsError> => {
-  const trimmed = name.trim();
-  if (!trimmed) {
-    return Effect.fail(invalidOptions('--name must be a non-empty directory name'));
-  }
-
-  if (DOT_ONLY_NAME_PATTERN.test(trimmed) || INVALID_ARCHIVE_NAME_PATTERN.test(trimmed)) {
-    return Effect.fail(
-      invalidOptions('--name must be a single safe directory name without path separators'),
-    );
-  }
-
-  return Effect.succeed(trimmed);
-};
-
-/**
- * Bounds a derived archive slug to a portable length by truncating and appending a stable hash.
- */
-const capArchiveName = (slug: string): string => {
-  if (slug.length <= MAX_ARCHIVE_NAME_LENGTH) {
-    return slug;
-  }
-
-  const hash = shortHash(slug);
-  const prefixLength = MAX_ARCHIVE_NAME_LENGTH - hash.length - 1;
-  const prefix = slug.slice(0, prefixLength).replace(TRAILING_HYPHENS_PATTERN, '');
-  return `${prefix}-${hash}`;
-};
-
-/**
- * Joins sanitized, lowercase URL or repository segments into a portable flat folder name.
- */
-const buildArchiveSlug = (segments: ReadonlyArray<string>, search: string): string => {
-  const base = segments.map((segment) => sanitizeSegment(segment).toLowerCase()).join('-');
-  const withQuery = search ? `${base}-${shortHash(search)}` : base;
-  return capArchiveName(withQuery);
-};
-
-/**
- * Derives a deterministic, filesystem-safe archive folder name for `--local` and `--global`.
- *
- * GitHub URLs map to `<owner>-<repo>` plus any selected subpath segments; website URLs map to
- * `<host>` (without a leading `www.`) plus scope path segments and an optional query hash.
- */
-export const deriveArchiveName = (
-  url: string,
-  provider: ProviderKind,
-): Effect.Effect<string, InvalidOptionsError> => {
-  if (provider === 'github') {
-    return parseInput(() => parseGitHubUrl(url)).pipe(
-      Effect.map((target) => {
-        const subpath = target.repositoryPath.split('/').filter(Boolean);
-        return buildArchiveSlug([target.owner, target.repository, ...subpath], '');
-      }),
-    );
-  }
-
-  return parseInput(() => normalizeUrl(url)).pipe(
-    Effect.map((parsed) => {
-      const host = parsed.host.replace(WWW_PREFIX_PATTERN, '');
-      const scopeSegments = scopePathFor(parsed).split('/').filter(Boolean);
-      return buildArchiveSlug([host, ...scopeSegments], parsed.search);
-    }),
-  );
-};
-
-/**
  * Normalizes a source URL for equality checks so equivalent forms match without failing on
  * hand-edited values.
  */
@@ -329,55 +271,119 @@ const canonicalSource = (value: string): string => {
 };
 
 /**
- * Locates an existing archive configuration file at the root of `archiveDirectory`, if any.
+ * Inspects a path without following symlinks, returning `undefined` only when the entry is absent.
  */
-const findExistingConfigPath = (fileSystem: FileSystem.FileSystem, archiveDirectory: string) =>
-  Effect.gen(function* () {
-    const primary = path.join(archiveDirectory, archiveConfigFilename);
-    if (yield* fileSystem.exists(primary)) {
-      return primary;
-    }
-
-    const legacy = path.join(archiveDirectory, legacyArchiveConfigFilename);
-    if (yield* fileSystem.exists(legacy)) {
-      return legacy;
-    }
-
-    return undefined;
-  });
+const lstatIfPresent = (fileSystem: FileSystem.FileSystem, targetPath: string) =>
+  fileSystem.lstat(targetPath).pipe(
+    Effect.map((info): FileSystem.File.Info | undefined => info),
+    Effect.catchIf(
+      (error) => error.reason._tag === 'NotFound',
+      () => Effect.undefined,
+    ),
+  );
 
 /**
- * Reads an existing archive configuration when one is present, failing clearly when it is corrupt
- * or unreadable so a download never silently clobbers an unknown folder.
+ * Verifies that an existing collection child is a real directory inside the collection boundary,
+ * rejecting symlinks (including dangling ones) and non-directory entries.
  */
-const readExistingArchive = (
+const verifyCollectionChild = (
+  fileSystem: FileSystem.FileSystem,
+  collectionBoundary: OutputBoundary,
   archiveDirectory: string,
-): Effect.Effect<ArchiveConfig | undefined, InvalidOptionsError, FileSystem.FileSystem> =>
+): Effect.Effect<boolean, InvalidOptionsError> =>
   Effect.gen(function* () {
-    const fileSystem = yield* FileSystem.FileSystem;
-    const configPath = yield* findExistingConfigPath(fileSystem, archiveDirectory);
-    if (configPath === undefined) {
+    const verified = yield* collectionBoundary.resolveFile(archiveDirectory);
+    const info = yield* lstatIfPresent(fileSystem, verified);
+    if (info === undefined) {
+      return false;
+    }
+
+    if (info.type !== 'Directory') {
+      return yield* invalidOptions(
+        `Archive destination ${archiveDirectory} already exists and is not a regular directory`,
+      );
+    }
+
+    return true;
+  }).pipe(
+    Effect.mapError((error) =>
+      error._tag === 'InvalidOptionsError'
+        ? error
+        : invalidOptions(`Archive destination ${archiveDirectory} is not safe: ${error.message}`),
+    ),
+  );
+
+/**
+ * Reads and decodes one archive configuration through the collection boundary, rejecting symlinks
+ * and non-file entries before decoding.
+ */
+const readVerifiedConfig = (
+  fileSystem: FileSystem.FileSystem,
+  collectionBoundary: OutputBoundary,
+  configPath: string,
+): Effect.Effect<ArchiveConfig | undefined, InvalidOptionsError> =>
+  Effect.gen(function* () {
+    const verified = yield* collectionBoundary.resolveFile(configPath);
+    const info = yield* lstatIfPresent(fileSystem, verified);
+    if (info === undefined) {
       return undefined;
     }
 
-    return yield* readArchiveConfig(configPath);
+    if (info.type !== 'File') {
+      return yield* invalidOptions(`Archive configuration ${configPath} must be a regular file`);
+    }
+
+    const source = yield* collectionBoundary.readFileString(configPath);
+    return yield* decodeArchiveConfig(source);
   }).pipe(
     Effect.mapError((error) =>
       invalidOptions(
-        `Existing archive at ${archiveDirectory} cannot be reused (${error.message}); pass --name or --output to use a different directory`,
+        `Existing archive at ${path.dirname(configPath)} cannot be reused (${error.message}); pass --name or --output to use a different directory`,
       ),
     ),
   );
 
 /**
+ * Reads an existing primary or legacy configuration inside a verified collection archive directory.
+ */
+const readExistingArchive = (
+  fileSystem: FileSystem.FileSystem,
+  collectionBoundary: OutputBoundary,
+  archiveDirectory: string,
+): Effect.Effect<ArchiveConfig | undefined, InvalidOptionsError> =>
+  Effect.gen(function* () {
+    const primary = yield* readVerifiedConfig(
+      fileSystem,
+      collectionBoundary,
+      path.join(archiveDirectory, archiveConfigFilename),
+    );
+    if (primary !== undefined) {
+      return primary;
+    }
+
+    return yield* readVerifiedConfig(
+      fileSystem,
+      collectionBoundary,
+      path.join(archiveDirectory, legacyArchiveConfigFilename),
+    );
+  });
+
+/**
  * Rejects downloads into a collection subfolder that already belongs to a different source URL.
  */
 const ensureNoSourceCollision = (
+  fileSystem: FileSystem.FileSystem,
+  collectionBoundary: OutputBoundary,
   archiveDirectory: string,
   incomingUrl: string,
-): Effect.Effect<void, InvalidOptionsError, FileSystem.FileSystem> =>
+): Effect.Effect<void, InvalidOptionsError> =>
   Effect.gen(function* () {
-    const existing = yield* readExistingArchive(archiveDirectory);
+    const exists = yield* verifyCollectionChild(fileSystem, collectionBoundary, archiveDirectory);
+    if (!exists) {
+      return yield* Effect.void;
+    }
+
+    const existing = yield* readExistingArchive(fileSystem, collectionBoundary, archiveDirectory);
     if (
       existing !== undefined &&
       canonicalSource(existing.source) !== canonicalSource(incomingUrl)
@@ -391,14 +397,52 @@ const ensureNoSourceCollision = (
   });
 
 /**
- * Resolves the exact archive destination for `docsdown <url>`, validating mutually exclusive
- * destination flags, deriving or validating collection folder names, and guarding against
- * cross-source collisions.
+ * Atomically reserves a collection archive slot across processes with an exclusive lock file,
+ * releasing it automatically when the enclosing scope exits.
  */
-export const resolveDownloadDestination = (
+const acquireArchiveLock = (
+  fileSystem: FileSystem.FileSystem,
+  collectionBoundary: OutputBoundary,
+  archiveName: string,
+  archiveDirectory: string,
+): Effect.Effect<void, InvalidOptionsError, Scope.Scope> => {
+  const lockPath = path.join(
+    collectionBoundary.rootDirectory,
+    `.${archiveName}${LOCK_FILE_SUFFIX}`,
+  );
+  return Effect.acquireRelease(
+    Effect.gen(function* () {
+      const verifiedLock = yield* collectionBoundary.resolveFile(lockPath);
+      yield* Effect.scoped(
+        fileSystem.open(verifiedLock, { flag: 'wx', noFollow: true }).pipe(Effect.asVoid),
+      );
+      return verifiedLock;
+    }).pipe(
+      Effect.mapError((error) =>
+        invalidOptions(
+          `Archive directory ${archiveDirectory} is currently locked by another download (${lockPath}: ${error.message}); wait for it to finish or remove the lock file if it crashed`,
+        ),
+      ),
+    ),
+    (verifiedLock) => collectionBoundary.removeFile(verifiedLock).pipe(Effect.ignore),
+  ).pipe(Effect.asVoid);
+};
+
+/**
+ * Resolves and reserves the exact archive destination for `docsdown <url>`.
+ *
+ * For `--local` and `--global`, this establishes a collection boundary, acquires an exclusive
+ * cross-process lock held until the enclosing `Scope` closes, rejects redirected child symlinks,
+ * and checks archive ownership through the boundary before any download writes begin.
+ */
+export const acquireDownloadDestination = (
   request: DownloadDestinationRequest,
   env?: DestinationEnvironment,
-): Effect.Effect<ResolvedDownloadDestination, InvalidOptionsError, FileSystem.FileSystem> =>
+): Effect.Effect<
+  ResolvedDownloadDestination,
+  InvalidOptionsError,
+  FileSystem.FileSystem | Scope.Scope
+> =>
   Effect.gen(function* () {
     const selection = yield* resolveExclusiveScope(request);
     if (selection.scope === 'custom') {
@@ -416,8 +460,15 @@ export const resolveDownloadDestination = (
         ? yield* validateArchiveName(request.name)
         : yield* deriveArchiveName(request.url, provider);
     const collectionRoot = yield* collectionRootFor(selection.scope, env);
+    const collectionBoundary = yield* makeOutputBoundary(collectionRoot).pipe(
+      Effect.mapError((error) =>
+        invalidOptions(`Unable to prepare ${selection.scope} docs directory: ${error.message}`),
+      ),
+    );
     const outputDirectory = path.join(collectionRoot, archiveName);
-    yield* ensureNoSourceCollision(outputDirectory, request.url);
+    const fileSystem = yield* FileSystem.FileSystem;
+    yield* acquireArchiveLock(fileSystem, collectionBoundary, archiveName, outputDirectory);
+    yield* ensureNoSourceCollision(fileSystem, collectionBoundary, outputDirectory, request.url);
     return { scope: selection.scope, outputDirectory };
   });
 

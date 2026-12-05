@@ -17,13 +17,17 @@ docsdown list --json
 
 Each entry reports `name`, `scope` (`local`, `global`, or `custom`), `path`, `contentPath`, `source`, `provider`, `lastSyncedAt`, `status`, `pagesDownloaded`, `truncated`, and `failures`. Pass `--output <directory>` if the project stores archives in a custom folder (for example `docs/libraries`).
 
-When `docsdown` is not on `PATH` or archives live in a custom location, fall back to the project's documented directory or discover `docsdown.json` files directly (including hidden directories such as `.docs`):
+When `docsdown` is not on `PATH` or archives live in a custom location, fall back to the project's documented directory or discover `docsdown.json` and legacy `.docsdown.json` files directly across both the project tree (including hidden directories such as `.docs`) and `~/.docsdown`, excluding generated `content/` and `media/` trees:
 
 ```sh
-rg --files --hidden --no-ignore -g 'docsdown.json' -g '!**/node_modules/**' -g '!**/.git/**'
+rg --files --hidden --no-ignore \
+  -g 'docsdown.json' -g '.docsdown.json' \
+  -g '!**/content/**' -g '!**/media/**' \
+  -g '!**/node_modules/**' -g '!**/.git/**' \
+  . ~/.docsdown
 ```
 
-The directory containing `docsdown.json` is an archive root. Its configuration identifies the original source and download scope; `manifest.json` indexes downloaded pages, file paths, timestamps, and failures. Website archives and GitHub archives have different layouts, so use the manifest to locate pages when filenames are unclear.
+The directory containing a top-level `docsdown.json` (or legacy `.docsdown.json`, outside any archive's `content/` or `media/` directory) is an archive root. Its configuration identifies the original source and download scope; `manifest.json` indexes downloaded pages, file paths, timestamps, and failures. Website archives and GitHub archives have different layouts, so use the manifest to locate pages when filenames are unclear.
 
 Choose the archive that matches the project's dependency and runtime. Check installed versions in package manifests and lockfiles against the documentation's version or scope. A download timestamp identifies a snapshot, not the installed library version; a source containing `latest` can change between refreshes.
 
