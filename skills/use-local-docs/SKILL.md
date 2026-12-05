@@ -33,7 +33,7 @@ else
 fi
 ```
 
-Ignore any match inside an already-identified archive's generated `content/` or `media/` directory (keep top-level archives even if an archive itself is named `content` or `media`, such as `.docs/content/docsdown.json`).
+Ignore any match inside an archive's generated `content/` or `media/` directory — including in-progress archives that currently contain `.docsdown.lock` before `docsdown.json` is written (keep top-level archives even if an archive itself is named `content` or `media`, such as `.docs/content/docsdown.json`).
 
 The directory containing a top-level `docsdown.json` (or legacy `.docsdown.json`, outside any archive's `content/` or `media/` directory) is an archive root. Its configuration identifies the original source and download scope; `manifest.json` indexes downloaded pages, file paths, timestamps, and failures. Website archives and GitHub archives have different layouts, so use the manifest to locate pages when filenames are unclear.
 

@@ -227,7 +227,7 @@ const portableRelativePath = (rootDirectory: string, filePath: string): string =
  * Rejects absolute, traversing, reserved, or non-canonical manifest paths before filesystem use.
  */
 const isSafeArchivePath = (value: string): boolean => {
-  if (!value || value.includes('\\') || path.posix.isAbsolute(value)) {
+  if (!value || value.includes('\\') || path.posix.isAbsolute(value) || value.endsWith('/')) {
     return false;
   }
 

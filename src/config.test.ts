@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from 'vite-plus/test';
 
 import type { DocumentationDownloadOptions } from './providers.ts';
 
+import { ARCHIVE_LOCK_FILENAME } from './archive-lock.ts';
 import {
   archiveConfigFilename,
   discoverArchiveConfigs,
@@ -132,6 +133,32 @@ describe('archive update configuration', () => {
     );
     expect(discovered).toEqual([
       { ok: true, path: path.join(archiveRoot, archiveConfigFilename), config },
+    ]);
+  });
+
+  it('skips generated trees of in-progress archives and does not treat a docsdown.json directory as a marker', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'docsdown-config-markers-'));
+    temporaryDirectories.push(root);
+    const config = makeArchiveConfig(options, 'website');
+
+    // In-progress initial download holds `.docsdown.lock` before root `docsdown.json` exists.
+    const inProgress = path.join(root, 'in-progress');
+    await mkdir(path.join(inProgress, 'content'), { recursive: true });
+    await writeFile(path.join(inProgress, ARCHIVE_LOCK_FILENAME), '');
+    await writeFile(
+      path.join(inProgress, 'content', archiveConfigFilename),
+      JSON.stringify(config),
+    );
+
+    // A collection child directory named `docsdown.json` must not hide sibling archives named `content`.
+    await mkdir(path.join(root, archiveConfigFilename), { recursive: true });
+    const contentArchive = path.join(root, 'content');
+    await mkdir(contentArchive, { recursive: true });
+    await run(writeArchiveConfig(contentArchive, config));
+
+    const discovered = await run(discoverArchiveConfigs(root));
+    expect(discovered).toEqual([
+      { ok: true, path: path.join(contentArchive, archiveConfigFilename), config },
     ]);
   });
 

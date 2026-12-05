@@ -6,6 +6,7 @@ import * as path from 'node:path';
 import type { OutputBoundary } from './output-boundary.ts';
 import type { ProviderKind, DocumentationDownloadOptions } from './providers.ts';
 
+import { ARCHIVE_LOCK_FILENAME } from './archive-lock.ts';
 import { InvalidOptionsError } from './errors.ts';
 import { encodeIndentedJsonFile, IndentedJsonText } from './json-text.ts';
 import { omitUndefined } from './omit-undefined.ts';
@@ -25,11 +26,13 @@ export const archiveConfigFilename = 'docsdown.json';
 export const legacyArchiveConfigFilename = '.docsdown.json';
 
 /**
- * Every filename that marks a directory as an archive root.
+ * Regular-file markers that identify a directory as an archive root (including in-progress
+ * downloads holding `.docsdown.lock` before `docsdown.json` is written).
  */
-const configFilenames: ReadonlySet<string> = new Set([
+const archiveRootMarkerFilenames: ReadonlySet<string> = new Set([
   archiveConfigFilename,
   legacyArchiveConfigFilename,
+  ARCHIVE_LOCK_FILENAME,
 ]);
 
 /**
@@ -331,18 +334,13 @@ export const discoverArchiveConfigs = Effect.fn('discoverArchiveConfigs')(functi
   const discover = (directory: string): Effect.Effect<void, PlatformError.PlatformError> =>
     Effect.gen(function* () {
       const entries = yield* fileSystem.readDirectory(directory);
-      // Inside an archive, everything except the root config was produced from remote content. A downloaded file
-      // named `docsdown.json` must never be mistaken for an archive the user configured.
-      const isArchiveRoot = entries.some((entry) => configFilenames.has(entry));
-
-      // A not-yet-migrated archive may briefly hold both names; the current one wins.
-      const hasCurrentConfig = entries.includes(archiveConfigFilename);
+      const verifiedEntries: Array<{
+        readonly entry: string;
+        readonly safePath: string;
+        readonly info: FileSystem.File.Info;
+      }> = [];
 
       for (const entry of entries.toSorted((left, right) => left.localeCompare(right))) {
-        if (isArchiveRoot && generatedDirectories.has(entry)) {
-          continue;
-        }
-
         // Entries that resolve outside the search root, such as escaping symlinks, are skipped silently.
         const safePath = yield* outputBoundary
           .resolveFile(path.join(directory, entry))
@@ -357,14 +355,34 @@ export const discoverArchiveConfigs = Effect.fn('discoverArchiveConfigs')(functi
           continue;
         }
 
+        verifiedEntries.push({ entry, safePath: safePath.value, info });
+      }
+
+      // Only regular marker files (never a directory named `docsdown.json`) mark an archive root.
+      // Including `.docsdown.lock` also prevents descending into `content/` or `media/` during an
+      // initial download before `docsdown.json` has been written.
+      const isArchiveRoot = verifiedEntries.some(
+        ({ entry, info }) => info.type === 'File' && archiveRootMarkerFilenames.has(entry),
+      );
+
+      // A not-yet-migrated archive may briefly hold both names; the current regular file wins.
+      const hasCurrentConfig = verifiedEntries.some(
+        ({ entry, info }) => info.type === 'File' && entry === archiveConfigFilename,
+      );
+
+      for (const { entry, safePath, info } of verifiedEntries) {
+        if (isArchiveRoot && generatedDirectories.has(entry)) {
+          continue;
+        }
+
         if (info.type === 'Directory') {
-          yield* discover(safePath.value);
+          yield* discover(safePath);
         } else if (
           info.type === 'File' &&
           (entry === archiveConfigFilename ||
             (entry === legacyArchiveConfigFilename && !hasCurrentConfig))
         ) {
-          configPaths.push(safePath.value);
+          configPaths.push(safePath);
         }
       }
     });
