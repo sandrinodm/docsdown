@@ -63,6 +63,11 @@ export type DocumentSource = {
    * Probe that produced the selected response.
    */
   readonly strategy: DocumentStrategy;
+
+  /**
+   * URL that served the response after HTTP redirects, which can differ from the probed URL.
+   */
+  readonly url: URL;
 };
 
 /**
@@ -83,6 +88,11 @@ type HttpTextResponse = {
    * Decoded response text.
    */
   readonly body: string;
+
+  /**
+   * URL that served the response after HTTP redirects, or the requested URL when unknown.
+   */
+  readonly url: URL;
 };
 
 /**
@@ -223,7 +233,7 @@ export const discoverHtmlLinks = Effect.fnUntraced(function* (url: URL) {
     return [];
   }
 
-  return extractHtmlLinks(response.body, url);
+  return extractHtmlLinks(response.body, response.url);
 });
 
 /**
@@ -263,6 +273,8 @@ const requestText = Effect.fnUntraced(function* (url: URL, accept: string) {
     status: response.status,
     contentType: response.headers['content-type']?.toLowerCase() ?? '',
     body,
+    // An empty final URL (unknown) resolves to the requested URL.
+    url: new URL(response.url, url),
   } satisfies HttpTextResponse;
 });
 
@@ -307,6 +319,7 @@ const documentSource = (
   body: response.body,
   contentType: response.contentType,
   strategy,
+  url: response.url,
 });
 
 /**
