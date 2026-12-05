@@ -1,10 +1,13 @@
 import * as path from 'node:path';
 import { describe, expect, it } from 'vite-plus/test';
-import { localizeDocument, type LocalizationPolicy } from './markdown.js';
+
+import type { LocalizationPolicy } from './markdown.ts';
+
+import { localizeDocument } from './markdown.ts';
 
 const websitePolicy = (
   pageFile: LocalizationPolicy['pageFile'] = () => undefined,
-  mediaFile: LocalizationPolicy['mediaFile'] = () => undefined
+  mediaFile: LocalizationPolicy['mediaFile'] = () => undefined,
 ): LocalizationPolicy => ({ pageFile, mediaFile });
 
 const localizeHtml = (source: string, url = new URL('https://example.com/docs/page')) =>
@@ -15,7 +18,7 @@ const localizeHtml = (source: string, url = new URL('https://example.com/docs/pa
       url,
       file: '/tmp/page.md',
     },
-    websitePolicy()
+    websitePolicy(),
   );
 
 describe('Document localization', () => {
@@ -24,17 +27,19 @@ describe('Document localization', () => {
     const result = localizeDocument(
       {
         format: 'html',
-        source: '<main><h1>Install</h1><p><a href="./next#step">Next</a></p><img src="/logo.svg"></main>',
+        source:
+          '<main><h1>Install</h1><p><a href="./next#step">Next</a></p><img src="/logo.svg"></main>',
         url: new URL('https://example.com/docs/install'),
         file: path.join(root, 'docs', 'install.md'),
       },
       {
         pageFile: (url) =>
-          url.pathname.startsWith('/docs/') ? path.join(root, 'docs', `${path.basename(url.pathname)}.md`) : undefined,
+          url.pathname.startsWith('/docs/')
+            ? path.join(root, 'docs', `${path.basename(url.pathname)}.md`)
+            : undefined,
         mediaFile: (url) => path.join(root, 'media', url.host, url.pathname),
-      }
+      },
     );
-
     expect(result).toEqual({
       markdown: '# Install\n\n[Next](./next.md#step)\n\n![](../media/example.com/logo.svg)\n',
       title: 'Install',
@@ -67,11 +72,12 @@ title: API
         file: path.join(root, 'docs', 'api.mdx'),
       },
       {
-        pageFile: (url) => (url.pathname.endsWith('/docs/guide.md') ? path.join(root, 'docs', 'guide.md') : undefined),
-        mediaFile: (url) => path.join(root, 'media', 'repository', url.pathname.split('/').slice(4).join('/')),
-      }
+        pageFile: (url) =>
+          url.pathname.endsWith('/docs/guide.md') ? path.join(root, 'docs', 'guide.md') : undefined,
+        mediaFile: (url) =>
+          path.join(root, 'media', 'repository', url.pathname.split('/').slice(4).join('/')),
+      },
     );
-
     expect(result).toEqual({
       markdown: `---
 title: API
@@ -102,7 +108,7 @@ title: API
         url: new URL('https://react.dev/learn.md'),
         file: '/tmp/learn.md',
       },
-      websitePolicy()
+      websitePolicy(),
     );
     const withAnchor = localizeDocument(
       {
@@ -111,7 +117,7 @@ title: API
         url: new URL('https://example.com/plugin.md'),
         file: '/tmp/plugin.md',
       },
-      websitePolicy()
+      websitePolicy(),
     );
     const withSingleQuotes = localizeDocument(
       {
@@ -120,7 +126,7 @@ title: API
         url: new URL('https://example.com/maintainers.md'),
         file: '/tmp/maintainers.md',
       },
-      websitePolicy()
+      websitePolicy(),
     );
     const withMalformedDoubleQuotes = localizeDocument(
       {
@@ -129,7 +135,7 @@ title: API
         url: new URL('https://example.com/invalid.md'),
         file: '/tmp/invalid.md',
       },
-      websitePolicy()
+      websitePolicy(),
     );
     const withGenericFrontmatter = localizeDocument(
       {
@@ -138,7 +144,7 @@ title: API
         url: new URL('https://vercel.com/docs.md'),
         file: '/tmp/vercel.md',
       },
-      websitePolicy()
+      websitePolicy(),
     );
     const withGenericFrontmatterOnly = localizeDocument(
       {
@@ -147,13 +153,13 @@ title: API
         url: new URL('https://example.com/index.md'),
         file: '/tmp/index.md',
       },
-      websitePolicy()
+      websitePolicy(),
     );
 
     expect(withFrontmatter.title).toBe('Quick Start');
     expect(withAnchor.title).toBe('Plugin API');
     expect(withSingleQuotes.title).toBe("Maintainer's Guide");
-    expect(withMalformedDoubleQuotes.title).toBe('Invalid \\q escape');
+    expect(withMalformedDoubleQuotes.title).toBe(String.raw`Invalid \q escape`);
     expect(withGenericFrontmatter.title).toBe('Vercel Documentation');
     expect(withGenericFrontmatterOnly.title).toBe('index');
   });
@@ -169,11 +175,12 @@ title: API
       },
       websitePolicy(
         () => undefined,
-        (url) => path.join(root, 'media', url.hostname, url.pathname)
-      )
+        (url) => path.join(root, 'media', url.hostname, url.pathname),
+      ),
     );
-
-    expect(result.markdown).toBe('![Repositories](../media/vercel.com/docs-assets/repositories.png)\n');
+    expect(result.markdown).toBe(
+      '![Repositories](../media/vercel.com/docs-assets/repositories.png)\n',
+    );
     expect(result.media).toEqual([new URL('https://vercel.com/docs-assets/repositories.png')]);
   });
 
@@ -186,7 +193,7 @@ title: API
         url: new URL('https://zod.dev/'),
         file: path.join(root, 'index.md'),
       },
-      websitePolicy(() => path.join(root, 'api.md'))
+      websitePolicy(() => path.join(root, 'api.md')),
     );
     const llms = localizeDocument(
       {
@@ -195,7 +202,7 @@ title: API
         url: new URL('https://svelte.dev/docs/svelte/$props/llms.txt'),
         file: path.join(root, 'docs', 'svelte', '$props', 'llms.txt.md'),
       },
-      websitePolicy(() => path.join(root, 'docs', 'svelte', '$bindable.md'))
+      websitePolicy(() => path.join(root, 'docs', 'svelte', '$bindable.md')),
     );
     const directoryMarkdown = localizeDocument(
       {
@@ -204,7 +211,7 @@ title: API
         url: new URL('https://fastify.dev/docs/latest.md'),
         file: path.join(root, 'fastify.md'),
       },
-      websitePolicy(() => path.join(root, 'Reference', 'Server', 'index.md'))
+      websitePolicy(() => path.join(root, 'Reference', 'Server', 'index.md')),
     );
     const rootLlms = localizeDocument(
       {
@@ -213,7 +220,7 @@ title: API
         url: new URL('https://example.com/llms.txt'),
         file: path.join(root, 'llms.txt.md'),
       },
-      websitePolicy(() => path.join(root, 'index.md'))
+      websitePolicy(() => path.join(root, 'index.md')),
     );
     const emptySection = localizeDocument(
       {
@@ -222,14 +229,16 @@ title: API
         url: new URL('https://zod.dev/'),
         file: path.join(root, 'index.md'),
       },
-      websitePolicy(() => path.join(root, 'api.md'))
+      websitePolicy(() => path.join(root, 'api.md')),
     );
 
     expect(section.markdown).toBe('[Strings](./api.md#strings)\n');
     expect(section.links).toEqual([new URL('https://zod.dev/api#strings')]);
     expect(llms.markdown).toBe('[Bindable](../$bindable.md)\n');
     expect(llms.links).toEqual([new URL('https://svelte.dev/docs/svelte/$bindable')]);
-    expect(directoryMarkdown.links).toEqual([new URL('https://fastify.dev/docs/latest/Reference/Server/')]);
+    expect(directoryMarkdown.links).toEqual([
+      new URL('https://fastify.dev/docs/latest/Reference/Server/'),
+    ]);
     expect(rootLlms.links).toEqual([new URL('https://example.com/')]);
     expect(emptySection.links).toEqual([new URL('https://zod.dev/api?id=')]);
   });
@@ -250,9 +259,8 @@ describe('HTML conversion', () => {
         </main>
       </body></html>
     `,
-      new URL('https://example.com/docs/install')
+      new URL('https://example.com/docs/install'),
     );
-
     expect(result.title).toBe('Install');
     expect(result.markdown).toContain('# Install');
     expect(result.markdown).not.toContain('Skip me');
@@ -278,12 +286,11 @@ describe('HTML conversion', () => {
         <i></i>
       </body></html>
     `,
-      new URL('https://example.com/docs/page')
+      new URL('https://example.com/docs/page'),
     );
-
     expect(result.title).toBe('Body fallback');
     expect(result.markdown).toContain('[Email](mailto:team@example.com)');
-    expect(result.markdown).toContain('[Broken](http://\\[invalid)');
+    expect(result.markdown).toContain(String.raw`[Broken](http://\[invalid)`);
     expect(result.markdown).toContain('https://example.com/images/first.webp');
     expect(result.markdown).toContain('data:image/png;base64,AAAA');
     expect(result.markdown).toContain('https://example.com/poster.jpg');
@@ -291,15 +298,19 @@ describe('HTML conversion', () => {
   });
 
   it('uses the full HTML fragment when no preferred container or title exists', () => {
-    const result = localizeHtml('<section><p>Loose documentation.</p></section>', new URL('https://example.com/docs'));
-
+    const result = localizeHtml(
+      '<section><p>Loose documentation.</p></section>',
+      new URL('https://example.com/docs'),
+    );
     expect(result.title).toBeUndefined();
     expect(result.markdown).toContain('Loose documentation.');
   });
 
   it('selects a preferred container that has no title', () => {
-    const result = localizeHtml('<main><p>Untitled documentation.</p></main>', new URL('https://example.com/docs'));
-
+    const result = localizeHtml(
+      '<main><p>Untitled documentation.</p></main>',
+      new URL('https://example.com/docs'),
+    );
     expect(result.title).toBeUndefined();
     expect(result.markdown).toBe('Untitled documentation.\n');
   });
@@ -326,15 +337,17 @@ describe('Markdown rewriting', () => {
         file: pageFile,
       },
       websitePolicy(
-        (url) => (url.pathname.startsWith('/docs/') ? path.join(root, `${url.pathname}.md`) : undefined),
-        (url) => path.join(root, 'media', url.host, url.pathname)
-      )
+        (url) =>
+          url.pathname.startsWith('/docs/') ? path.join(root, `${url.pathname}.md`) : undefined,
+        (url) => path.join(root, 'media', url.host, url.pathname),
+      ),
     );
-
     expect(result.markdown).toContain('[Install](./install.md#requirements)');
     expect(result.markdown).toContain('![Logo](../media/example.com/images/logo.svg)');
     expect(result.markdown).toContain('[Example](./do-not-rewrite)');
-    expect(result.links.map((url) => url.href)).toContain('https://example.com/docs/install#requirements');
+    expect(result.links.map((url) => url.href)).toContain(
+      'https://example.com/docs/install#requirements',
+    );
     expect(result.media.map((url) => url.href)).toContain('https://example.com/images/logo.svg');
   });
 
@@ -343,7 +356,10 @@ describe('Markdown rewriting', () => {
     const pageFile = path.join(root, 'docs', 'advanced.md');
     const policy = websitePolicy(
       (url) => (url.pathname === '/docs/local' ? path.join(root, 'docs', 'local.md') : undefined),
-      (url) => (url.pathname.includes('unmapped') ? undefined : path.join(root, 'media', url.host, url.pathname))
+      (url) =>
+        url.pathname.includes('unmapped')
+          ? undefined
+          : path.join(root, 'media', url.host, url.pathname),
     );
     const result = localizeDocument(
       {
@@ -378,9 +394,8 @@ describe('Markdown rewriting', () => {
         url: new URL('https://example.com/docs/advanced'),
         file: pageFile,
       },
-      policy
+      policy,
     );
-
     expect(result.title).toBe('Advanced API');
     expect(result.markdown).toContain('[Local][local]');
     expect(result.markdown).toContain('[local]: ./local.md#part');
@@ -396,7 +411,7 @@ describe('Markdown rewriting', () => {
         '/media/lazy.png',
         '/media/srcset.png',
         '/media/poster.png',
-      ])
+      ]),
     );
   });
 
@@ -408,9 +423,8 @@ describe('Markdown rewriting', () => {
         url: new URL('https://example.com/docs/plain'),
         file: '/tmp/plain.md',
       },
-      websitePolicy()
+      websitePolicy(),
     );
-
     expect(result).toMatchObject({ title: undefined, links: [], media: [] });
   });
 
@@ -422,9 +436,8 @@ describe('Markdown rewriting', () => {
         url: new URL('https://example.com/docs/plain'),
         file: '/tmp/plain.md',
       },
-      websitePolicy()
+      websitePolicy(),
     );
-
     expect(result.title).toBeUndefined();
     expect(result.media).toEqual([]);
   });

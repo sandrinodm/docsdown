@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vite-plus/test';
-import { parseGitHubUrl, planGitHubSnapshot, resolveGitHubScopes } from './github-snapshot.js';
+
+import { parseGitHubUrl, planGitHubSnapshot, resolveGitHubScopes } from './github-snapshot.ts';
 
 describe('GitHub URL interpretation', () => {
   it('parses repositories, trees, blobs, raw files, and .git suffixes', () => {
@@ -20,16 +21,22 @@ describe('GitHub URL interpretation', () => {
       repositoryPath: 'README.md',
       exactFile: true,
     });
-    expect(parseGitHubUrl(new URL('https://raw.githubusercontent.com/acme/docs/main/README.md'))).toMatchObject({
+    expect(
+      parseGitHubUrl(new URL('https://raw.githubusercontent.com/acme/docs/main/README.md')),
+    ).toMatchObject({
       ref: 'main',
       repositoryPath: 'README.md',
       exactFile: true,
     });
-    expect(parseGitHubUrl('https://raw.githubusercontent.com/acme/docs/main/assets/logo.png')).toMatchObject({
+    expect(
+      parseGitHubUrl('https://raw.githubusercontent.com/acme/docs/main/assets/logo.png'),
+    ).toMatchObject({
       repositoryPath: 'assets/logo.png',
       exactFile: false,
     });
-    expect(parseGitHubUrl('https://raw.githubusercontent.com/acme/docs/main/docs/component.mdx')).toMatchObject({
+    expect(
+      parseGitHubUrl('https://raw.githubusercontent.com/acme/docs/main/docs/component.mdx'),
+    ).toMatchObject({
       repositoryPath: 'docs/component.mdx',
       exactFile: true,
     });
@@ -37,8 +44,12 @@ describe('GitHub URL interpretation', () => {
 
   it('rejects unsupported and incomplete GitHub URLs', () => {
     expect(() => parseGitHubUrl('https://github.com/acme')).toThrow('owner and repository');
-    expect(() => parseGitHubUrl('https://github.com/acme/docs/tree')).toThrow('must include a branch');
-    expect(() => parseGitHubUrl('https://raw.githubusercontent.com/acme/docs')).toThrow('owner, repository, ref');
+    expect(() => parseGitHubUrl('https://github.com/acme/docs/tree')).toThrow(
+      'must include a branch',
+    );
+    expect(() => parseGitHubUrl('https://raw.githubusercontent.com/acme/docs')).toThrow(
+      'owner, repository, ref',
+    );
     expect(() => parseGitHubUrl('https://gitlab.com/acme/docs')).toThrow('Unsupported GitHub URL');
   });
 
@@ -54,9 +65,20 @@ describe('GitHub URL interpretation', () => {
       'packages/sdk/docs',
     ]);
     expect(resolveGitHubScopes(tree, ['guides'])).toEqual(['documentation/guides']);
-    expect(() => resolveGitHubScopes(blob, ['docs'])).toThrow('cannot be combined with a GitHub blob URL');
-    for (const selection of ['', '.', '..', '../private', 'docs/../private', 'docs\\private']) {
-      expect(() => resolveGitHubScopes(repository, [selection])).toThrow('Invalid GitHub include path');
+    expect(() => resolveGitHubScopes(blob, ['docs'])).toThrow(
+      'cannot be combined with a GitHub blob URL',
+    );
+    for (const selection of [
+      '',
+      '.',
+      '..',
+      '../private',
+      'docs/../private',
+      String.raw`docs\private`,
+    ]) {
+      expect(() => resolveGitHubScopes(repository, [selection])).toThrow(
+        'Invalid GitHub include path',
+      );
     }
   });
 });
@@ -79,7 +101,6 @@ describe('GitHub snapshot planning', () => {
         ],
       },
     });
-
     expect(plan.target).toEqual({
       owner: 'acme',
       repository: 'mono',
@@ -89,7 +110,10 @@ describe('GitHub snapshot planning', () => {
     });
     expect(plan.ref).toBe('main');
     expect(plan.scopes).toEqual(['docs', 'packages/sdk/docs']);
-    expect(plan.markdown.map((entry) => entry.path)).toEqual(['docs/start.md', 'packages/sdk/docs/api.mdx']);
+    expect(plan.markdown.map((entry) => entry.path)).toEqual([
+      'docs/start.md',
+      'packages/sdk/docs/api.mdx',
+    ]);
     expect(plan.blobSize('docs/start.md')).toBe(8);
     expect(plan.truncated).toBe(false);
   });
@@ -102,7 +126,7 @@ describe('GitHub snapshot planning', () => {
         maxPages: 0,
         singlePage: false,
         tree: { truncated: false, entries: [{ path: 'README.md', type: 'blob', size: 1 }] },
-      })
+      }),
     ).toThrow('--max-pages must be at least 1');
   });
 
@@ -121,7 +145,6 @@ describe('GitHub snapshot planning', () => {
         ],
       },
     });
-
     expect(plan.ref).toBe('v2');
     expect(plan.scopes).toEqual(['docs/guide.md']);
     expect(plan.markdown.map((entry) => entry.path)).toEqual(['docs/guide.md']);
@@ -142,9 +165,12 @@ describe('GitHub snapshot planning', () => {
         ],
       },
     } as const;
-
-    expect(planGitHubSnapshot({ ...request, maxPages: 1, singlePage: false }).markdown).toHaveLength(1);
-    expect(planGitHubSnapshot({ ...request, maxPages: 2, singlePage: true })).toMatchObject({ truncated: true });
+    expect(
+      planGitHubSnapshot({ ...request, maxPages: 1, singlePage: false }).markdown,
+    ).toHaveLength(1);
+    expect(planGitHubSnapshot({ ...request, maxPages: 2, singlePage: true })).toMatchObject({
+      truncated: true,
+    });
     expect(planGitHubSnapshot({ ...request, singlePage: false })).toMatchObject({
       markdown: request.tree.entries,
       truncated: false,
@@ -158,7 +184,7 @@ describe('GitHub snapshot planning', () => {
         maxPages: 10,
         singlePage: false,
         tree: { truncated: false, entries: [] },
-      })
+      }),
     ).toThrow('Could not resolve a GitHub ref for https://github.com/acme/docs');
   });
 });

@@ -1,8 +1,12 @@
+import { DateTime, Effect, Option, Schema } from 'effect';
 import { createHash, randomUUID } from 'node:crypto';
 import * as path from 'node:path';
-import { Effect, Option, Schema } from 'effect';
-import { archiveConfigFilename, legacyArchiveConfigFilename } from './config.js';
-import { makeOutputBoundary, type OutputBoundary } from './output-boundary.js';
+
+import type { OutputBoundary } from './output-boundary.ts';
+
+import { archiveConfigFilename, legacyArchiveConfigFilename } from './config.ts';
+import { encodeIndentedJsonFile } from './json-text.ts';
+import { makeOutputBoundary } from './output-boundary.ts';
 
 /**
  * Archive resource classes with distinct cleanup and reporting semantics.
@@ -91,8 +95,8 @@ export interface ManifestRun {
   /**
    * Exact path subtrees selected for this run.
    *
-   * Website crawls contain the single link-discovery scope. GitHub crawls may contain several explicitly included
-   * repository folders.
+   * Website crawls contain the single link-discovery scope. GitHub crawls may contain several
+   * explicitly included repository folders.
    */
   readonly scopePaths: ReadonlyArray<string>;
 
@@ -202,7 +206,8 @@ const bookkeepingFilenames: ReadonlySet<string> = new Set([
 /**
  * Computes the content digest used to detect local changes before deletion.
  */
-const digest = (content: string | Uint8Array): string => createHash('sha256').update(content).digest('hex');
+const digest = (content: string | Uint8Array): string =>
+  createHash('sha256').update(content).digest('hex');
 
 /**
  * Measures strings as encoded UTF-8 and binary resources by their byte length.
@@ -225,7 +230,12 @@ const isSafeArchivePath = (value: string): boolean => {
   }
 
   const normalized = path.posix.normalize(value);
-  if (normalized !== value || normalized === '.' || normalized === '..' || normalized.startsWith('../')) {
+  if (
+    normalized !== value ||
+    normalized === '.' ||
+    normalized === '..' ||
+    normalized.startsWith('../')
+  ) {
     return false;
   }
 
@@ -234,14 +244,38 @@ const isSafeArchivePath = (value: string): boolean => {
 };
 
 /**
+ * A lowercase hex SHA-256 digest.
+ */
+const SHA256_HEX_PATTERN = /^[a-f0-9]{64}$/;
+
+/**
  * Digest-bearing ownership record accepted from an untrusted manifest.
  */
 const ArchiveFileSchema = Schema.Struct({
+  /**
+   * Portable path relative to the archive root; unsafe or bookkeeping paths are rejected.
+   */
   path: Schema.String.check(Schema.makeFilter(isSafeArchivePath)),
+
+  /**
+   * Resource class of the file.
+   */
   kind: Schema.Literals(['page', 'media', 'index']),
+
+  /**
+   * Source URL the file was downloaded from.
+   */
   url: Schema.String,
-  sha256: Schema.String.check(Schema.makeFilter((value) => /^[a-f0-9]{64}$/.test(value))),
-  bytes: Schema.Number,
+
+  /**
+   * Lowercase hex SHA-256 digest of the content docsdown wrote.
+   */
+  sha256: Schema.String.check(Schema.makeFilter((value) => SHA256_HEX_PATTERN.test(value))),
+
+  /**
+   * Size of the written content in bytes.
+   */
+  bytes: Schema.Finite,
 });
 
 /**
@@ -251,10 +285,20 @@ const ArchiveFileSchema = Schema.Struct({
  */
 const PreviousManifestSchema = Schema.fromJsonString(
   Schema.Union([
-    Schema.Struct({ ownedFiles: Schema.Array(Schema.Unknown) }),
-    Schema.Struct({ files: Schema.Array(Schema.Unknown) }),
+    Schema.Struct({
+      /**
+       * Files the previous run owned, written by current versions.
+       */
+      ownedFiles: Schema.Array(Schema.Unknown),
+    }),
+    Schema.Struct({
+      /**
+       * Files written by versions that predate `ownedFiles`.
+       */
+      files: Schema.Array(Schema.Unknown),
+    }),
     Schema.Struct({}),
-  ])
+  ]),
 );
 
 /**
@@ -268,7 +312,8 @@ const decodePreviousManifest = Schema.decodeUnknownOption(PreviousManifestSchema
 const decodeArchiveFile = Schema.decodeUnknownOption(ArchiveFileSchema);
 
 /**
- * Filters unsafe ownership records, resolves duplicate paths by last value, and sorts deterministically.
+ * Filters unsafe ownership records, resolves duplicate paths by last value, and sorts
+ * deterministically.
  */
 const normalizedFiles = (files: ReadonlyArray<ArchiveFile>): Array<ArchiveFile> => {
   const byPath = new Map<string, ArchiveFile>();
@@ -278,7 +323,7 @@ const normalizedFiles = (files: ReadonlyArray<ArchiveFile>): Array<ArchiveFile> 
     }
   }
 
-  return [...byPath.values()].sort((left, right) => left.path.localeCompare(right.path));
+  return [...byPath.values()].toSorted((left, right) => left.path.localeCompare(right.path));
 };
 
 /**
@@ -314,26 +359,45 @@ const mergeOwnedFiles = (...sets: ReadonlyArray<ReadonlyArray<ArchiveFile>>): Ar
   normalizedFiles(sets.flat());
 
 /**
+ * One downloaded resource about to be written into the archive.
+ */
+export type ArchiveResource = {
+  /**
+   * Resource class, which decides cleanup and reporting.
+   */
+  readonly kind: ArchiveFileKind;
+
+  /**
+   * Source URL the content was downloaded from.
+   */
+  readonly url: string;
+
+  /**
+   * Exact text or bytes written to disk, digested for later ownership checks.
+   */
+  readonly content: string | Uint8Array;
+};
+
+/**
  * Describes a generated archive file so later runs can verify ownership before removing it.
  */
 export const describeArchiveFile = (
   rootDirectory: string,
   filePath: string,
-  kind: ArchiveFileKind,
-  url: string,
-  content: string | Uint8Array
+  resource: ArchiveResource,
 ): ArchiveFile => ({
   path: portableRelativePath(rootDirectory, filePath),
-  kind,
-  url,
-  sha256: digest(content),
-  bytes: byteLength(content),
+  kind: resource.kind,
+  url: resource.url,
+  sha256: digest(resource.content),
+  bytes: byteLength(resource.content),
 });
 
 /**
  * Removes one stale owned file unless it was edited locally since docsdown wrote it.
  *
- * A missing file counts as removed. Filesystem errors are reported per file so one problem never blocks the others.
+ * A missing file counts as removed. Filesystem errors are reported per file so one problem never
+ * blocks the others.
  */
 const cleanStaleFile = (outputBoundary: OutputBoundary, rootDirectory: string, file: ArchiveFile) =>
   Effect.gen(function* () {
@@ -350,21 +414,29 @@ const cleanStaleFile = (outputBoundary: OutputBoundary, rootDirectory: string, f
     yield* outputBoundary.removeFile(destination);
     return { state: 'removed', file } as const;
   }).pipe(
-    Effect.catch((error) => Effect.succeed({ state: 'failed', file, message: error.message } satisfies CleanupResult))
+    Effect.catch((error) =>
+      Effect.succeed({ state: 'failed', file, message: error.message } satisfies CleanupResult),
+    ),
   );
 
 /**
  * Writes the latest manifest, snapshots successful runs, and safely removes stale tool-owned files.
  */
-export const finalizeManifest = Effect.fn('finalizeManifest')(function* (rootDirectory: string, run: ManifestRun) {
+export const finalizeManifest = Effect.fn('finalizeManifest')(function* (
+  rootDirectory: string,
+  run: ManifestRun,
+) {
   const outputBoundary = yield* makeOutputBoundary(rootDirectory);
   const currentFiles = normalizedFiles(run.files);
 
   // Files the previous run owned but this run did not produce are stale.
-  const previous = yield* outputBoundary.readFileString(path.join(rootDirectory, manifestFilename)).pipe(
-    Effect.map((source) => parsePreviousManifest(source)),
-    Effect.catch(() => Effect.succeed(undefined))
-  );
+  const previous = yield* outputBoundary
+    .readFileString(path.join(rootDirectory, manifestFilename))
+    .pipe(
+      Effect.map((source) => parsePreviousManifest(source)),
+      // A missing or unreadable previous manifest means there is nothing to clean up yet.
+      Effect.orElseSucceed(() => undefined),
+    );
   const previousOwned = normalizedFiles(previous?.ownedFiles ?? []);
   const currentPaths = new Set(currentFiles.map((file) => file.path));
   const staleFiles = previousOwned.filter((file) => !currentPaths.has(file.path));
@@ -373,9 +445,13 @@ export const finalizeManifest = Effect.fn('finalizeManifest')(function* (rootDir
   const crawlSucceeded = run.failures.length === 0 && !run.truncated;
   const cleanupEligible = crawlSucceeded && run.cleanupEnabled;
   const cleanupResults = cleanupEligible
-    ? yield* Effect.forEach(staleFiles, (file) => cleanStaleFile(outputBoundary, rootDirectory, file), {
-        concurrency: 1,
-      })
+    ? yield* Effect.forEach(
+        staleFiles,
+        (file) => cleanStaleFile(outputBoundary, rootDirectory, file),
+        {
+          concurrency: 1,
+        },
+      )
     : [];
 
   const removed: Array<string> = [];
@@ -397,10 +473,11 @@ export const finalizeManifest = Effect.fn('finalizeManifest')(function* (rootDir
   const ownedFiles = cleanupEligible
     ? mergeOwnedFiles(currentFiles, preservedFiles, failedFiles)
     : mergeOwnedFiles(previousOwned, currentFiles);
-  const status = crawlSucceeded && cleanupFailures.length === 0 ? ('success' as const) : ('partial' as const);
+  const status =
+    crawlSucceeded && cleanupFailures.length === 0 ? ('success' as const) : ('partial' as const);
   const preserved = preservedFiles.map((file) => file.path);
 
-  const downloadedAt = new Date().toISOString();
+  const downloadedAt = DateTime.formatIso(yield* DateTime.now);
   const runId = `${downloadedAt.replaceAll(':', '-')}-${randomUUID().slice(0, 8)}`;
   const manifest = {
     schemaVersion: 1,
@@ -414,7 +491,7 @@ export const finalizeManifest = Effect.fn('finalizeManifest')(function* (rootDir
     pagesDownloaded: run.pagesDownloaded,
     mediaDownloaded: run.mediaDownloaded,
     indexesDownloaded: run.indexesDownloaded,
-    pages: [...run.pages].sort((left, right) => left.url.localeCompare(right.url)),
+    pages: run.pages.toSorted((left, right) => left.url.localeCompare(right.url)),
     strategies: run.strategies,
     failures: run.failures,
     truncated: run.truncated,
@@ -428,8 +505,8 @@ export const finalizeManifest = Effect.fn('finalizeManifest')(function* (rootDir
       failures: cleanupFailures,
     },
   };
-
-  yield* outputBoundary.writeFile(path.join(rootDirectory, manifestFilename), `${JSON.stringify(manifest, null, 2)}\n`);
+  const json = yield* encodeIndentedJsonFile(manifest);
+  yield* outputBoundary.writeFile(path.join(rootDirectory, manifestFilename), json);
 
   return { status, removed, preserved, cleanupFailures } satisfies ManifestResult;
 });

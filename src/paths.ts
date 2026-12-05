@@ -40,7 +40,8 @@ export const mediaExtensions = new Set([
  *
  * The hash prevents two URLs with the same path and different queries from overwriting each other.
  */
-const shortHash = (value: string): string => createHash('sha256').update(value).digest('hex').slice(0, 10);
+const shortHash = (value: string): string =>
+  createHash('sha256').update(value).digest('hex').slice(0, 10);
 
 /**
  * Decodes a URL segment without allowing malformed percent escapes to abort an archive run.
@@ -56,16 +57,17 @@ export const safeDecode = (value: string): string => {
 /**
  * Converts an untrusted URL path segment into a portable, non-empty filesystem segment.
  *
- * Reserved filename characters, ASCII control characters, whitespace, and dot-only names are normalized.
+ * Reserved filename characters, ASCII control characters, whitespace, and dot-only names are
+ * normalized.
  */
 export const sanitizeSegment = (value: string): string => {
   const sanitized = safeDecode(value)
     .normalize('NFKC')
     // oxlint-disable-next-line eslint/no-control-regex -- Portable filenames cannot contain ASCII control characters.
-    .replace(/[<>:"/\\|?*\u0000-\u001f]/g, '-')
-    .replace(/\s+/g, '-')
+    .replaceAll(/[<>:"/\\|?*\u0000-\u001f]/g, '-')
+    .replaceAll(/\s+/g, '-')
     .replace(/^\.+$/, '_')
-    .replace(/^-+|-+$/g, '');
+    .replaceAll(/^-+|-+$/g, '');
   return sanitized || '_';
 };
 
@@ -84,7 +86,8 @@ export const normalizeUrl = (value: string | URL): URL => {
 /**
  * Converts a URL pathname into sanitized archive path segments.
  */
-const pathnameSegments = (url: URL): Array<string> => url.pathname.split('/').filter(Boolean).map(sanitizeSegment);
+const pathnameSegments = (url: URL): Array<string> =>
+  url.pathname.split('/').filter(Boolean).map(sanitizeSegment);
 
 /**
  * Adds a stable query hash before a filename extension when the URL contains search parameters.
@@ -107,7 +110,8 @@ const withQueryHash = (filename: string, url: URL): string => {
 export const pageFilePath = (root: string, url: URL): string => {
   const contentRoot = path.join(root, 'content');
   const segments = pathnameSegments(url);
-  if (segments.length === 0) {
+  const last = segments.at(-1);
+  if (last === undefined) {
     return path.join(contentRoot, withQueryHash('index.md', url));
   }
 
@@ -115,13 +119,14 @@ export const pageFilePath = (root: string, url: URL): string => {
     return path.join(contentRoot, ...segments, withQueryHash('index.md', url));
   }
 
-  const last = segments[segments.length - 1] as string;
   if (llmsIndexFilenames.has(last.toLowerCase())) {
     return path.join(contentRoot, ...segments.slice(0, -1), withQueryHash(last, url));
   }
 
   const extension = path.extname(last).toLowerCase();
-  const filename = pageExtensions.has(extension) ? `${last.slice(0, -extension.length)}.md` : `${last}.md`;
+  const filename = pageExtensions.has(extension)
+    ? `${last.slice(0, -extension.length)}.md`
+    : `${last}.md`;
   return path.join(contentRoot, ...segments.slice(0, -1), withQueryHash(filename, url));
 };
 
@@ -131,7 +136,6 @@ export const pageFilePath = (root: string, url: URL): string => {
 export const mediaFilePath = (root: string, url: URL): string => {
   const segments = pathnameSegments(url);
   const rawName = segments.at(-1) ?? 'index';
-
   const filename = withQueryHash(rawName, url);
   return path.join(root, 'media', sanitizeSegment(url.host), ...segments.slice(0, -1), filename);
 };
@@ -201,4 +205,5 @@ export const isInScope = (candidate: URL, start: URL, scopePath: string): boolea
 /**
  * Identifies media URLs by their pathname extension.
  */
-export const isMediaUrl = (url: URL): boolean => mediaExtensions.has(path.posix.extname(url.pathname).toLowerCase());
+export const isMediaUrl = (url: URL): boolean =>
+  mediaExtensions.has(path.posix.extname(url.pathname).toLowerCase());

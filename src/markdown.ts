@@ -1,5 +1,8 @@
-import { load } from 'cheerio';
+import type { CheerioAPI } from 'cheerio';
 import type { Root } from 'mdast';
+
+import { load } from 'cheerio';
+import { Option, Schema } from 'effect';
 import rehypeParse from 'rehype-parse';
 import rehypeRemark from 'rehype-remark';
 import remarkFrontmatter from 'remark-frontmatter';
@@ -9,7 +12,9 @@ import remarkParse from 'remark-parse';
 import remarkStringify from 'remark-stringify';
 import { unified } from 'unified';
 import { visit } from 'unist-util-visit';
-import { isMediaUrl, markdownRelativePath } from './paths.js';
+
+import { omitUndefined } from './omit-undefined.ts';
+import { isMediaUrl, markdownRelativePath } from './paths.ts';
 
 /**
  * Normalized Markdown plus the resources discovered while parsing it.
@@ -165,10 +170,11 @@ const htmlProcessor = unified()
   .use(remarkStringify, stringifyOptions);
 
 /**
- * Resolves one reference against an already selected base URL and applies shared documentation URL normalization.
+ * Resolves one reference against an already selected base URL and applies shared documentation URL
+ * normalization.
  */
-const resolveHttpReferenceAgainst = (value: string, base: URL): URL | undefined => {
-  const destination = value.startsWith('`') && value.endsWith('`') ? value.slice(1, -1) : value;
+const resolveHttpReferenceAgainst = (value: string | undefined, base: URL): URL | undefined => {
+  const destination = value?.startsWith('`') && value.endsWith('`') ? value.slice(1, -1) : value;
   if (!destination || /^(?:data|mailto|tel|javascript):/i.test(destination)) {
     return undefined;
   }
@@ -202,15 +208,19 @@ const resolveHttpReferenceAgainst = (value: string, base: URL): URL | undefined 
 /**
  * Resolves a reference using standard URL document-relative semantics.
  *
- * This is the correct behavior for site indexes such as `/docs/llms.txt`, where `./guide` means `/docs/guide`.
+ * This is the correct behavior for site indexes such as `/docs/llms.txt`, where `./guide` means
+ * `/docs/guide`.
  */
 export const resolveStandardHttpReference = (value: string, base: URL): URL | undefined =>
   resolveHttpReferenceAgainst(value, new URL(base));
 
 /**
- * Resolves a reference to HTTP(S), including compatibility for documentation hosts that expose per-page `llms.txt`.
+ * Resolves a reference to HTTP(S), including compatibility for documentation hosts that expose
+ * per-page `llms.txt`.
+ *
+ * Returns `undefined` for a missing or empty reference, a non-HTTP(S) scheme or an invalid URL.
  */
-export const resolveHttpReference = (value: string, base: URL): URL | undefined => {
+export const resolveHttpReference = (value: string | undefined, base: URL): URL | undefined => {
   // Links inside a per-page `guide/llms.txt` are relative to the page `guide`, not to the index file.
   const referenceBase = new URL(base);
   if (referenceBase.pathname.endsWith('/llms.txt')) {
@@ -244,10 +254,15 @@ const uniqueUrls = (urls: Iterable<URL>): Array<URL> => {
 const normalizeTitle = (value: string): string | undefined => {
   const title = value
     .replace(/\s*\{(?:#[^}]+|\/\*[^}]*\*\/|\/\/)\}\s*$/u, '')
-    .replace(/\s+/gu, ' ')
+    .replaceAll(/\s+/gu, ' ')
     .trim();
   return title || undefined;
 };
+
+/**
+ * Decodes a double-quoted YAML scalar, whose escapes match JSON's, into its string value.
+ */
+const decodeJsonString = Schema.decodeOption(Schema.fromJsonString(Schema.String));
 
 /**
  * Reads a scalar `title` from leading YAML frontmatter without interpreting unrelated metadata.
@@ -255,7 +270,6 @@ const normalizeTitle = (value: string): string | undefined => {
 const frontmatterTitle = (source: string): string | undefined => {
   const frontmatter = source.match(/^(?:\uFEFF)?---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/u)?.[1];
   const rawTitle = frontmatter?.match(/^title:[ \t]*(.*?)[ \t]*$/mu)?.[1];
-
   // Block scalars (`title: |`) span several lines and are not worth a YAML parser here.
   if (!rawTitle || rawTitle === '|' || rawTitle === '>') {
     return undefined;
@@ -263,32 +277,37 @@ const frontmatterTitle = (source: string): string | undefined => {
 
   let title = rawTitle;
   if (rawTitle.startsWith('"') && rawTitle.endsWith('"')) {
-    try {
-      const parsed = JSON.parse(rawTitle) as unknown;
-      if (typeof parsed === 'string') {
-        title = parsed;
-      }
-    } catch {
-      title = rawTitle.slice(1, -1);
-    }
+    title = Option.getOrElse(decodeJsonString(rawTitle), () => rawTitle.slice(1, -1));
   } else if (rawTitle.startsWith("'") && rawTitle.endsWith("'")) {
-    title = rawTitle.slice(1, -1).replace(/''/gu, "'");
+    title = rawTitle.slice(1, -1).replaceAll("''", "'");
   }
 
   return normalizeTitle(title);
 };
 
 /**
- * Selects the first candidate from an HTML `srcset` attribute.
- *
- * Asset selection deliberately ignores density and width hints because every candidate represents the same content.
+ * Serializes the children of `selection`: what Cheerio's `.html()` returns for a non-empty
+ * selection, typed as the string it always is for one.
  */
-const firstSrcsetUrl = (value: string | undefined): string | undefined => value?.split(',')[0]?.trim().split(/\s+/)[0];
+const innerHtml = ($: CheerioAPI, selection: ReturnType<CheerioAPI>): string =>
+  $.html(selection.contents());
 
 /**
- * Reads an image's source, including the lazy-loading attributes many documentation themes use instead of `src`.
+ * Selects the first candidate from an HTML `srcset` attribute.
+ *
+ * Asset selection deliberately ignores density and width hints because every candidate represents
+ * the same content.
  */
-const imageSource = (element: { attr(name: string): string | undefined }): string | undefined =>
+const firstSrcsetUrl = (value: string | undefined): string | undefined =>
+  value?.split(',')[0]?.trim().split(/\s+/)[0];
+
+/**
+ * Reads an image's source, including the lazy-loading attributes many documentation themes use
+ * instead of `src`.
+ */
+const imageSource = (element: {
+  readonly attr: (name: string) => string | undefined;
+}): string | undefined =>
   element.attr('src') ||
   element.attr('data-src') ||
   element.attr('data-lazy-src') ||
@@ -299,11 +318,15 @@ const imageSource = (element: { attr(name: string): string | undefined }): strin
  *
  * Discovered page and media URLs are appended to the supplied collections for crawl scheduling.
  */
-const rewriteHtmlAttributes = (html: string, context: RewriteContext, links: Array<URL>, media: Array<URL>): string => {
+const rewriteHtmlAttributes = (
+  html: string,
+  context: RewriteContext,
+  links: Array<URL>,
+  media: Array<URL>,
+): string => {
   const $ = load(html, null, false);
-
   $('a[href]').each((_, element) => {
-    const url = resolveHttpReference($(element).attr('href') as string, context.pageUrl);
+    const url = resolveHttpReference($(element).attr('href'), context.pageUrl);
     if (!url) {
       return;
     }
@@ -316,7 +339,7 @@ const rewriteHtmlAttributes = (html: string, context: RewriteContext, links: Arr
   });
 
   $('img, video, source').each((_, element) => {
-    const url = resolveHttpReference(imageSource($(element)) ?? '', context.pageUrl);
+    const url = resolveHttpReference(imageSource($(element)), context.pageUrl);
     if (!url) {
       return;
     }
@@ -329,7 +352,7 @@ const rewriteHtmlAttributes = (html: string, context: RewriteContext, links: Arr
   });
 
   $('video[poster]').each((_, element) => {
-    const url = resolveHttpReference($(element).attr('poster') as string, context.pageUrl);
+    const url = resolveHttpReference($(element).attr('poster'), context.pageUrl);
     if (!url) {
       return;
     }
@@ -341,11 +364,12 @@ const rewriteHtmlAttributes = (html: string, context: RewriteContext, links: Arr
     }
   });
 
-  return $.root().html() as string;
+  return innerHtml($, $.root());
 };
 
 /**
- * Reads the plain text of the document's first heading, ignoring formatting such as links or emphasis.
+ * Reads the plain text of the document's first heading, ignoring formatting such as links or
+ * emphasis.
  */
 const firstHeadingText = (tree: Root): string | undefined => {
   const heading = tree.children.find((node) => node.type === 'heading');
@@ -355,7 +379,7 @@ const firstHeadingText = (tree: Root): string | undefined => {
 
   const text = heading.children
     .filter((node) => node.type === 'text' || node.type === 'inlineCode')
-    .map((node) => String(node.value))
+    .map((node) => node.value)
     .join('');
   return normalizeTitle(text);
 };
@@ -363,7 +387,8 @@ const firstHeadingText = (tree: Root): string | undefined => {
 /**
  * Chooses a document title, preferring frontmatter over the first heading.
  *
- * Some generators emit the placeholder frontmatter title `index`; the heading is more useful in that case.
+ * Some generators emit the placeholder frontmatter title `index`; the heading is more useful in
+ * that case.
  */
 const documentTitle = (source: string, tree: Root): string | undefined => {
   const metadataTitle = frontmatterTitle(source);
@@ -378,11 +403,12 @@ const documentTitle = (source: string, tree: Root): string | undefined => {
 /**
  * Parses Markdown, discovers resources, and rewrites resolvable links to local archive paths.
  *
- * Fenced code is untouched because rewriting operates on semantic MDAST link, image, definition, and HTML nodes.
+ * Fenced code is untouched because rewriting operates on semantic MDAST link, image, definition,
+ * and HTML nodes.
  */
 const rewriteMarkdown = (source: string, context: RewriteContext): MarkdownDocument => {
   const processor = context.mdx ? mdxProcessor : markdownProcessor;
-  const tree = processor.parse(source) as Root;
+  const tree = processor.parse(source);
   const links: Array<URL> = [];
   const media: Array<URL> = [];
 
@@ -458,9 +484,12 @@ const contentSelectors = [
  *
  * Navigation, scripts, forms, and other non-content elements are removed before selector ranking.
  */
-const preferredContent = (html: string): { readonly content: string; readonly title?: string } => {
+const preferredContent = (html: string) => {
   const $ = load(html);
-  const title = $('main h1, article h1, h1').first().text().trim() || $('title').first().text().trim() || undefined;
+  const title =
+    $('main h1, article h1, h1').first().text().trim() ||
+    $('title').first().text().trim() ||
+    undefined;
 
   $('script, style, noscript, template, nav, footer, form, button, svg').remove();
   $('i:empty, em:empty, strong:empty, b:empty').remove();
@@ -468,24 +497,25 @@ const preferredContent = (html: string): { readonly content: string; readonly ti
   for (const selector of contentSelectors) {
     const candidate = $(selector).first();
     if (candidate.length > 0 && candidate.text().trim().length > 0) {
-      return { content: candidate.html() as string, ...(title ? { title } : {}) };
+      return omitUndefined({ content: innerHtml($, candidate), title });
     }
   }
 
-  return { content: $('body').html() as string, ...(title ? { title } : {}) };
+  return omitUndefined({ content: innerHtml($, $('body')), title });
 };
 
 /**
- * Converts an HTML response to GFM Markdown after resolving page and media references to absolute URLs.
+ * Converts an HTML response to GFM Markdown after resolving page and media references to absolute
+ * URLs.
  *
- * Video elements become poster images and ordinary links so their assets survive Markdown serialization.
+ * Video elements become poster images and ordinary links so their assets survive Markdown
+ * serialization.
  */
-const htmlToMarkdown = (html: string, pageUrl: URL): { readonly markdown: string; readonly title?: string } => {
+const htmlToMarkdown = (html: string, pageUrl: URL) => {
   const { content, title } = preferredContent(html);
   const $ = load(content, null, false);
-
   $('a[href]').each((_, element) => {
-    const url = resolveHttpReference($(element).attr('href') as string, pageUrl);
+    const url = resolveHttpReference($(element).attr('href'), pageUrl);
     if (url) {
       $(element).attr('href', url.href);
     }
@@ -501,14 +531,14 @@ const htmlToMarkdown = (html: string, pageUrl: URL): { readonly markdown: string
 
   $('video, video source').each((_, element) => {
     const source = $(element).attr('src') || firstSrcsetUrl($(element).attr('srcset'));
-    const url = resolveHttpReference(source ?? '', pageUrl);
+    const url = resolveHttpReference(source, pageUrl);
     if (url) {
       $(element).attr('src', url.href);
     }
   });
 
   $('video[poster]').each((_, element) => {
-    const url = resolveHttpReference($(element).attr('poster') as string, pageUrl);
+    const url = resolveHttpReference($(element).attr('poster'), pageUrl);
     if (url) {
       $(element).attr('poster', url.href);
     }
@@ -538,23 +568,27 @@ const htmlToMarkdown = (html: string, pageUrl: URL): { readonly markdown: string
     video.replaceWith(replacement);
   });
 
-  return {
-    markdown: String(htmlProcessor.processSync($.root().html() as string)).trimEnd(),
-    ...(title ? { title } : {}),
-  };
+  return omitUndefined({
+    markdown: String(htmlProcessor.processSync(innerHtml($, $.root()))).trimEnd(),
+    title,
+  });
 };
 
 /**
- * Converts, parses, discovers, and rewrites one source document through a provider localization policy.
+ * Converts, parses, discovers, and rewrites one source document through a provider localization
+ * policy.
  *
- * HTML title extraction takes precedence over a converted Markdown heading, matching website archive behavior.
+ * HTML title extraction takes precedence over a converted Markdown heading, matching website
+ * archive behavior.
  */
-export const localizeDocument = (document: LocalDocumentInput, policy: LocalizationPolicy): MarkdownDocument => {
+export const localizeDocument = (
+  document: LocalDocumentInput,
+  policy: LocalizationPolicy,
+): MarkdownDocument => {
   const converted =
     document.format === 'html'
       ? htmlToMarkdown(document.source, document.url)
       : { markdown: document.source, title: undefined };
-
   const localized = rewriteMarkdown(converted.markdown, {
     mdx: document.format === 'mdx',
     pageUrl: document.url,
@@ -564,6 +598,5 @@ export const localizeDocument = (document: LocalDocumentInput, policy: Localizat
     isMediaUrl,
     relativePath: markdownRelativePath,
   });
-
   return converted.title ? { ...localized, title: converted.title } : localized;
 };

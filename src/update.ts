@@ -1,7 +1,14 @@
+import type { Redacted } from 'effect';
+
+import { Effect, Result } from 'effect';
 import * as path from 'node:path';
-import { Effect, Result, type Redacted } from 'effect';
-import { discoverArchiveConfigs, makeArchiveConfig, writeArchiveConfig, type ArchiveConfig } from './config.js';
-import { downloadDocumentation, type DocumentationDownloadOptions } from './providers.js';
+
+import type { ArchiveConfig } from './config.ts';
+import type { DocumentationDownloadOptions } from './providers.ts';
+
+import { discoverArchiveConfigs, makeArchiveConfig, writeArchiveConfig } from './config.ts';
+import { omitUndefined } from './omit-undefined.ts';
+import { downloadDocumentation } from './providers.ts';
 
 /**
  * Options controlling a recursive update of managed documentation archives.
@@ -15,7 +22,7 @@ export interface UpdateDocumentationOptions {
   /**
    * Runtime-only GitHub credential, never persisted in archive configuration.
    */
-  readonly githubToken?: Redacted.Redacted<string>;
+  readonly githubToken?: Redacted.Redacted;
 }
 
 /**
@@ -59,20 +66,21 @@ export interface UpdateDocumentationSummary {
 const optionsFromConfig = (
   config: ArchiveConfig,
   configPath: string,
-  options: UpdateDocumentationOptions
+  options: UpdateDocumentationOptions,
 ): DocumentationDownloadOptions => ({
   url: config.source,
   outputDirectory: path.dirname(configPath),
   provider: config.provider,
   ...config.options,
-  ...(options.githubToken ? { githubToken: options.githubToken } : {}),
+  ...omitUndefined({ githubToken: options.githubToken }),
 });
 
 /**
- * Downloads one archive and writes its token-free update configuration after pages have been produced.
+ * Downloads one archive and writes its token-free update configuration after pages have been
+ * produced.
  */
 export const downloadAndConfigure = Effect.fn('downloadAndConfigure')(function* (
-  options: DocumentationDownloadOptions
+  options: DocumentationDownloadOptions,
 ) {
   const summary = yield* downloadDocumentation(options);
   const config = makeArchiveConfig(options, summary.provider);
@@ -83,10 +91,11 @@ export const downloadAndConfigure = Effect.fn('downloadAndConfigure')(function* 
 /**
  * Discovers and sequentially refreshes every managed archive beneath one output directory.
  *
- * Individual invalid configurations and failed downloads are reported after all other archives have been attempted.
+ * Individual invalid configurations and failed downloads are reported after all other archives have
+ * been attempted.
  */
 export const updateDocumentationArchives = Effect.fn('updateDocumentationArchives')(function* (
-  options: UpdateDocumentationOptions
+  options: UpdateDocumentationOptions,
 ) {
   const discovered = yield* discoverArchiveConfigs(options.outputDirectory);
   const failures: Array<UpdateFailure> = [];
@@ -99,7 +108,9 @@ export const updateDocumentationArchives = Effect.fn('updateDocumentationArchive
       continue;
     }
 
-    const result = yield* Effect.result(downloadAndConfigure(optionsFromConfig(entry.config, entry.path, options)));
+    const result = yield* Effect.result(
+      downloadAndConfigure(optionsFromConfig(entry.config, entry.path, options)),
+    );
     if (Result.isFailure(result)) {
       failures.push({ configPath: entry.path, message: result.failure.message });
       continue;

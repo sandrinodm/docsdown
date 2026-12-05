@@ -1,0 +1,28 @@
+catalogMode: prefer
+
+catalog:
+  '@effect/platform-node': 4.1.7
+  '@effect/tsgo': 0.74.1
+  '@types/mdast': 4.0.4
+  '@types/node': 26.6.11
+  '@vitest/coverage-v8': 5.1.1
+  '@yieldkit/oxlint-config': 0.6.1
+  effect: 4.1.7
+  typescript: ^7.0.2
+  vite: npm:@voidzero-dev/vite-plus-core@8.3.8001
+  vite-plus: 1.8.0
+  # vite-plus 1.8.0 pins vitest 5.1.1 and refuses to run coverage with a provider of another
+  # version, so the runner, the override and @vitest/coverage-v8 stay on the version it pins.
+  vitest: 5.1.1
+overrides:
+  vite@*: 'catalog:'
+  vitest@*: 'catalog:'
+peerDependencyRules:
+  allowAny:
+    - vite
+  allowedVersions:
+    vite: '*'
+allowBuilds:
+  esbuild: true
+minimumReleaseAgeExclude:
+  - '@yieldkit/oxlint-config@0.6.1'

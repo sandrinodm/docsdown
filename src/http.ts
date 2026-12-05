@@ -1,7 +1,8 @@
-import { Data, Duration, Effect, Layer, Schedule } from 'effect';
+import type * as HttpClientResponse from 'effect/http/HttpClientResponse';
+
+import { Data, Duration, Effect, Layer, Predicate, Schedule } from 'effect';
 import * as HttpClient from 'effect/http/HttpClient';
 import * as HttpClientError from 'effect/http/HttpClientError';
-import type * as HttpClientResponse from 'effect/http/HttpClientResponse';
 
 /**
  * Transport resilience applied to every documentation, GitHub, and media request.
@@ -24,8 +25,8 @@ export interface HttpResiliencePolicy {
 }
 
 /**
- * Production policy: patient enough for slow documentation hosts, bounded enough that one stalled request cannot hang
- * an archive run indefinitely.
+ * Production policy: patient enough for slow documentation hosts, bounded enough that one stalled
+ * request cannot hang an archive run indefinitely.
  */
 export const defaultHttpResiliencePolicy: HttpResiliencePolicy = {
   /**
@@ -47,13 +48,15 @@ export const defaultHttpResiliencePolicy: HttpResiliencePolicy = {
 /**
  * Response statuses that signal a temporary condition worth another attempt.
  *
- * HTTP 500 is deliberately excluded: documentation hosts often answer optional probes such as `page.md` or `llms.txt`
- * with a persistent 500, and retrying those would add seconds of backoff to every page without changing the outcome.
+ * HTTP 500 is deliberately excluded: documentation hosts often answer optional probes such as
+ * `page.md` or `llms.txt` with a persistent 500, and retrying those would add seconds of backoff to
+ * every page without changing the outcome.
  */
 const retryableStatuses: ReadonlySet<number> = new Set([408, 429, 502, 503, 504]);
 
 /**
- * Carries a retryable response through the error channel so responses and transport errors share one retry budget.
+ * Carries a retryable response through the error channel so responses and transport errors share
+ * one retry budget.
  */
 class RetryableResponse extends Data.TaggedError('RetryableResponse')<{
   /**
@@ -63,23 +66,24 @@ class RetryableResponse extends Data.TaggedError('RetryableResponse')<{
 }> {}
 
 /**
- * Identifies failures that may succeed on another attempt: retryable responses and transport failures, including
- * per-attempt timeouts. Encoding, decoding, and invalid-URL failures are deterministic and fail immediately.
+ * Identifies failures that may succeed on another attempt: retryable responses and transport
+ * failures, including per-attempt timeouts. Encoding, decoding, and invalid-URL failures are
+ * deterministic and fail immediately.
  */
 const isRetryableError = (error: unknown): boolean =>
-  error instanceof RetryableResponse ||
+  Predicate.isTagged(error, 'RetryableResponse') ||
   (HttpClientError.isHttpClientError(error) && error.reason._tag === 'TransportError');
 
 /**
  * Adds a per-attempt timeout and bounded exponential retries for transient failures.
  *
- * Transport errors, timed-out attempts, and HTTP 408, 429, 502, 503, and 504 responses share one budget of
- * `policy.retries` additional attempts. A final retryable response is returned unchanged so callers can still report
- * its status code.
+ * Transport errors, timed-out attempts, and HTTP 408, 429, 502, 503, and 504 responses share one
+ * budget of `policy.retries` additional attempts. A final retryable response is returned unchanged
+ * so callers can still report its status code.
  */
 export const withResilience = (
   client: HttpClient.HttpClient,
-  policy: HttpResiliencePolicy = defaultHttpResiliencePolicy
+  policy: HttpResiliencePolicy = defaultHttpResiliencePolicy,
 ): HttpClient.HttpClient =>
   client.pipe(
     HttpClient.transform((response, request) =>
@@ -95,34 +99,35 @@ export const withResilience = (
                 request,
                 description: `No response within ${Duration.format(Duration.fromInputUnsafe(policy.requestTimeout))}`,
               }),
-            })
+            }),
           ),
-      })
+      }),
     ),
     HttpClient.transformResponse((attempt) =>
       attempt.pipe(
-        Effect.flatMap((response) =>
-          retryableStatuses.has(response.status)
-            ? Effect.fail(new RetryableResponse({ response }))
-            : Effect.succeed(response)
+        Effect.filterOrFail(
+          (response) => !retryableStatuses.has(response.status),
+          (response) => new RetryableResponse({ response }),
         ),
         Effect.retry({
           schedule: Schedule.exponential(policy.retryBaseDelay),
           times: policy.retries,
           while: isRetryableError,
         }),
-        Effect.catchTag('RetryableResponse', (error) => Effect.succeed(error.response))
-      )
-    )
+        Effect.catchTag('RetryableResponse', (error) => Effect.succeed(error.response)),
+      ),
+    ),
   );
 
 /**
  * Replaces the ambient `HttpClient` with its resilient variant for every downstream request.
  */
-export const resilientHttpClientLayer = (policy: HttpResiliencePolicy = defaultHttpResiliencePolicy) =>
+export const resilientHttpClientLayer = (
+  policy: HttpResiliencePolicy = defaultHttpResiliencePolicy,
+): Layer.Layer<HttpClient.HttpClient, never, HttpClient.HttpClient> =>
   Layer.effect(
     HttpClient.HttpClient,
     Effect.gen(function* () {
       return withResilience(yield* HttpClient.HttpClient, policy);
-    })
+    }),
   );

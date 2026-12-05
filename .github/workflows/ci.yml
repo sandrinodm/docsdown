@@ -9,57 +9,15 @@ on:
 permissions:
   contents: read
 
+# Cancel superseded PR runs only: every commit on main keeps its CI run, which releases depend on.
+# A push gets a group of its own, since a queued run in a shared group is cancelled by the next one.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  quality:
-    name: Quality (Node 24)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: package-lock.json
-
-      - name: Install declared npm version
-        run: npm install --global "$(node -p 'require("./package.json").packageManager')"
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Check
-        run: npm run check
-
-      - name: Test with coverage
-        run: npm run test:coverage
-
-      - name: Build package
-        run: npm run build
-
-      - name: Inspect package contents
-        run: npm pack --dry-run
-
-      - name: Verify lifecycle operations left the repository clean
-        shell: bash
-        run: |
-          status="$(git status --porcelain=v1 --untracked-files=all)"
-          if [[ -n "$status" ]]; then
-            echo "Build, test, or package lifecycle operations modified the repository:"
-            printf '%s\n' "$status"
-            exit 1
-          fi
-
-  package-smoke:
-    name: Package smoke (${{ matrix.os }}, Node ${{ matrix.node }})
-    needs: quality
+  check:
+    name: Check (${{ matrix.os }}, Node ${{ matrix.node }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
@@ -67,60 +25,46 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            node: '26'
-            run_tests: true
-          - os: macos-latest
+            node: '24.11.0'
+          - os: ubuntu-latest
             node: '24'
-            run_tests: true
+          - os: ubuntu-latest
+            node: '26'
+          - os: macos-latest
+            node: '26'
+          # docsdown writes archives to the local filesystem, so path and symlink handling also
+          # runs on Windows.
           - os: windows-latest
             node: '24'
-            run_tests: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 12.25.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: ${{ matrix.node }}
-          cache: npm
-          cache-dependency-path: package-lock.json
-
-      - name: Install declared npm version
-        run: npm install --global "$(node -p 'require("./package.json").packageManager')"
-
-      - name: Install dependencies
-        run: npm ci
-
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Format, lint and type checks
+        if: matrix.os == 'ubuntu-latest' && matrix.node == '26'
+        run: pnpm check
+      - name: Test with coverage
+        if: matrix.os == 'ubuntu-latest' && matrix.node == '26'
+        run: pnpm test:coverage
       - name: Test
-        if: matrix.run_tests
-        run: npm test
-
-      - name: Build package
-        run: npm run build
-
-      - name: Pack and execute installed CLI
+        if: matrix.os != 'ubuntu-latest' || matrix.node != '26'
+        run: pnpm test
+      - name: Build and pack the npm package
+        run: pnpm pack --out "$RUNNER_TEMP/docsdown.tgz"
+        shell: bash
+      - name: Test the installed package
+        run: pnpm test:package "$RUNNER_TEMP/docsdown.tgz"
+        shell: bash
+      - name: Verify checks leave the checkout clean
         shell: bash
         run: |
-          package_dir="$RUNNER_TEMP/package-artifact"
-          mkdir -p "$package_dir"
-          # The prepack build writes progress to stdout, so locate the tarball instead of parsing `npm pack --json`.
-          npm pack --pack-destination "$package_dir"
-          archives=("$package_dir"/*.tgz)
-          if [[ ${#archives[@]} -ne 1 ]]; then
-            echo "Expected exactly one package archive, found ${#archives[@]}."
-            exit 1
-          fi
-          npm install --global "${archives[0]}"
-          docsdown --help
-          docsdown --version
-
-      - name: Verify lifecycle operations left the repository clean
-        shell: bash
-        run: |
-          status="$(git status --porcelain=v1 --untracked-files=all)"
-          if [[ -n "$status" ]]; then
-            echo "Build, test, or package lifecycle operations modified the repository:"
-            printf '%s\n' "$status"
-            exit 1
-          fi
+          git diff --exit-code
+          test -z "$(git ls-files --others --exclude-standard)"

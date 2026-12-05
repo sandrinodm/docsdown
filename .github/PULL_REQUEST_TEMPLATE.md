@@ -4,11 +4,10 @@
 
 ## Verification
 
-- [ ] `npm run check`
-- [ ] `npm run test:coverage`
-- [ ] `npm run build`
-- [ ] `npm pack --dry-run` when package contents or metadata changed
+- [ ] `pnpm check`
+- [ ] `pnpm test:coverage`
+- [ ] `pnpm pack --out /tmp/docsdown.tgz && pnpm test:package /tmp/docsdown.tgz` when package contents, metadata or CLI output changed
 
 ## Documentation
 
-<!-- Note any README, manifest, or CLI help changes, or explain why none are needed. -->
+<!-- Note README, docs/internals.md, manifest format or CLI help changes, or explain why none are needed. -->

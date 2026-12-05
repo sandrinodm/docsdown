@@ -1,8 +1,14 @@
-import type { Root } from 'mdast';
 import remarkParse from 'remark-parse';
 import { unified } from 'unified';
 import { visit } from 'unist-util-visit';
-import { resolveStandardHttpReference } from './markdown.js';
+
+import { resolveStandardHttpReference } from './markdown.ts';
+
+/**
+ * A `Source: <url>` or `Source: url` boundary line that documentation generators write between the
+ * pages of a combined `llms-full.txt`.
+ */
+const LLMS_FULL_SOURCE_PATTERN = /^[ \t]*Source:[ \t]*(?:<([^>\r\n]+)>|(\S+))[ \t]*$/gimu;
 
 /**
  * Conventional site-supplied indexes supported by website discovery.
@@ -29,12 +35,16 @@ export interface LlmsIndexCandidate {
  *
  * Both the proposal and common `llms-full.txt` generators require the content to begin with an H1.
  */
-export const looksLikeLlmsIndex = (source: string): boolean => /^(?:\uFEFF)?#[ \t]+\S/u.test(source);
+export const looksLikeLlmsIndex = (source: string): boolean =>
+  /^(?:\uFEFF)?#[ \t]+\S/u.test(source);
 
 /**
  * Returns root and selected-scope index locations in stable priority order.
  */
-export const llmsIndexCandidates = (startUrl: URL, scopePath: string): ReadonlyArray<LlmsIndexCandidate> => {
+export const llmsIndexCandidates = (
+  startUrl: URL,
+  scopePath: string,
+): ReadonlyArray<LlmsIndexCandidate> => {
   const directories = ['/', scopePath === '/' ? '/' : `${scopePath.replace(/\/+$/u, '')}/`];
   const seen = new Set<string>();
   const candidates: Array<LlmsIndexCandidate> = [];
@@ -58,7 +68,7 @@ export const llmsIndexCandidates = (startUrl: URL, scopePath: string): ReadonlyA
  * Extracts the first semantic Markdown link from every `llms.txt` file-list item.
  */
 const extractLlmsTxtReferences = (source: string): ReadonlyArray<string> => {
-  const tree = unified().use(remarkParse).parse(source) as Root;
+  const tree = unified().use(remarkParse).parse(source);
 
   const references: Array<string> = [];
   visit(tree, 'listItem', (listItem) => {
@@ -79,23 +89,26 @@ const extractLlmsTxtReferences = (source: string): ReadonlyArray<string> => {
  * Extracts generator-defined source boundaries from a combined `llms-full.txt` document.
  */
 const extractLlmsFullReferences = (source: string): ReadonlyArray<string> =>
-  [...source.matchAll(/^[ \t]*Source:[ \t]*(?:<([^>\r\n]+)>|(\S+))[ \t]*$/gimu)].map(
-    (match) => match[1] ?? (match[2] as string)
+  [...source.matchAll(LLMS_FULL_SOURCE_PATTERN)].map(
+    // Exactly one alternative captures; `join` turns the group that did not into ''.
+    (match) => match.slice(1).join(''),
   );
 
 /**
  * Extracts the structured page references used by conventional LLM indexes.
  *
- * `llms.txt` contributes specification-defined Markdown file-list entries. `llms-full.txt` contributes the `Source:`
- * boundaries emitted by common documentation generators. Parsing only those structural lines avoids treating links in
- * examples or prose from a full documentation dump as crawl directives.
+ * `llms.txt` contributes specification-defined Markdown file-list entries. `llms-full.txt`
+ * contributes the `Source:` boundaries emitted by common documentation generators. Parsing only
+ * those structural lines avoids treating links in examples or prose from a full documentation dump
+ * as crawl directives.
  */
 export const extractLlmsIndexLinks = (
   source: string,
   baseUrl: URL,
-  filename: LlmsIndexFilename
+  filename: LlmsIndexFilename,
 ): ReadonlyArray<URL> => {
-  const references = filename === 'llms.txt' ? extractLlmsTxtReferences(source) : extractLlmsFullReferences(source);
+  const references =
+    filename === 'llms.txt' ? extractLlmsTxtReferences(source) : extractLlmsFullReferences(source);
   const seen = new Set<string>();
   const links: Array<URL> = [];
   for (const reference of references) {

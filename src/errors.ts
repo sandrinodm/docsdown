@@ -28,13 +28,15 @@ export class DownloadError extends Data.TaggedError('DownloadError')<{
 /**
  * Normalizes an unknown thrown value into its human-readable message.
  */
-export const causeMessage = (cause: unknown): string => (cause instanceof Error ? cause.message : String(cause));
+export const causeMessage = (cause: unknown): string =>
+  cause instanceof Error ? cause.message : String(cause);
 
 /**
- * Evaluates synchronous input parsing and turns any thrown validation failure into a typed option error.
+ * Evaluates synchronous input parsing and turns any thrown validation failure into a typed option
+ * error.
  *
- * Parsers such as `new URL` and the GitHub URL model throw on malformed input; lifting them here keeps those failures in
- * the typed error channel instead of surfacing as defects.
+ * Parsers such as `new URL` and the GitHub URL model throw on malformed input; lifting them here
+ * keeps those failures in the typed error channel instead of surfacing as defects.
  */
 export const parseInput = <A>(evaluate: () => A): Effect.Effect<A, InvalidOptionsError> =>
   Effect.try({

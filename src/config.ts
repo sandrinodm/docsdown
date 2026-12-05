@@ -1,8 +1,14 @@
+import type { PlatformError } from 'effect';
+
+import { Effect, FileSystem, Option, Schema } from 'effect';
 import * as path from 'node:path';
-import { Effect, FileSystem, Option, Schema, type PlatformError } from 'effect';
-import { causeMessage, InvalidOptionsError } from './errors.js';
-import { makeOutputBoundary } from './output-boundary.js';
-import type { ProviderKind, DocumentationDownloadOptions } from './providers.js';
+
+import type { ProviderKind, DocumentationDownloadOptions } from './providers.ts';
+
+import { InvalidOptionsError } from './errors.ts';
+import { encodeIndentedJsonFile, IndentedJsonText } from './json-text.ts';
+import { omitUndefined } from './omit-undefined.ts';
+import { makeOutputBoundary } from './output-boundary.ts';
 
 /**
  * Reserved per-archive configuration filename discovered by `docsdown update`.
@@ -12,15 +18,18 @@ export const archiveConfigFilename = 'docsdown.json';
 /**
  * Hidden configuration filename written by docsdown 0.3 and earlier.
  *
- * It is still discovered so existing archives keep updating, and is replaced by {@link archiveConfigFilename} the next
- * time the archive's configuration is written.
+ * It is still discovered so existing archives keep updating, and is replaced by
+ * {@link archiveConfigFilename} the next time the archive's configuration is written.
  */
 export const legacyArchiveConfigFilename = '.docsdown.json';
 
 /**
  * Every filename that marks a directory as an archive root.
  */
-const configFilenames: ReadonlySet<string> = new Set([archiveConfigFilename, legacyArchiveConfigFilename]);
+const configFilenames: ReadonlySet<string> = new Set([
+  archiveConfigFilename,
+  legacyArchiveConfigFilename,
+]);
 
 /**
  * Non-secret crawl settings persisted for repeatable archive updates.
@@ -133,16 +142,58 @@ const PositiveInt = Schema.Int.check(Schema.isGreaterThanOrEqualTo(1));
  * Runtime decoder for untrusted per-archive JSON configuration.
  */
 const ArchiveConfigSchema = Schema.Struct({
+  /**
+   * Configuration format version; only version 1 exists.
+   */
   schemaVersion: Schema.Literal(1),
+
+  /**
+   * Starting documentation URL used to recreate the archive.
+   */
   source: Schema.NonEmptyString,
+
+  /**
+   * Provider adapter selected during the original download.
+   */
   provider: Schema.Literals(['website', 'github']),
+
+  /**
+   * Non-secret options reused by later updates.
+   */
   options: Schema.Struct({
+    /**
+     * Maximum number of simultaneous requests, at least 1.
+     */
     concurrency: PositiveInt,
+
+    /**
+     * Optional page limit, at least 1 when present.
+     */
     maxPages: Schema.optionalKey(PositiveInt),
+
+    /**
+     * Maximum size of one media response in bytes, at least 1.
+     */
     maxMediaBytes: PositiveInt,
+
+    /**
+     * Whether only the starting page is archived.
+     */
     singlePage: Schema.Boolean,
+
+    /**
+     * Whether stale generated files are kept after an update.
+     */
     keepStale: Schema.Boolean,
+
+    /**
+     * Whether request-level progress is printed.
+     */
     verbose: Schema.Boolean,
+
+    /**
+     * GitHub paths selected relative to the source URL scope.
+     */
     githubPaths: Schema.Array(Schema.String),
   }),
 });
@@ -152,29 +203,31 @@ const ArchiveConfigSchema = Schema.Struct({
  */
 const decodeArchiveConfig = (source: string) =>
   Effect.gen(function* () {
-    const json = yield* Effect.try({
-      try: () => JSON.parse(source) as unknown,
-      /**
-       * Keeps the parser's position-bearing message, which the shorthand `Effect.try` form would discard.
-       */
-      catch: (cause) => new InvalidOptionsError({ message: `Invalid JSON: ${causeMessage(cause)}` }),
-    });
-
+    const json = yield* Schema.decodeEffect(IndentedJsonText)(source).pipe(
+      Effect.mapError(
+        (error) => new InvalidOptionsError({ message: `Invalid JSON: ${error.message}` }),
+      ),
+    );
     return yield* Schema.decodeUnknownEffect(ArchiveConfigSchema)(json).pipe(
-      Effect.mapError((error) => new InvalidOptionsError({ message: `Invalid configuration: ${error.message}` }))
+      Effect.mapError(
+        (error) => new InvalidOptionsError({ message: `Invalid configuration: ${error.message}` }),
+      ),
     );
   });
 
 /**
  * Converts active download options into a token-free portable configuration.
  */
-export const makeArchiveConfig = (options: DocumentationDownloadOptions, provider: ProviderKind): ArchiveConfig => ({
+export const makeArchiveConfig = (
+  options: DocumentationDownloadOptions,
+  provider: ProviderKind,
+): ArchiveConfig => ({
   schemaVersion: 1,
   source: options.url,
   provider,
   options: {
     concurrency: options.concurrency,
-    ...(options.maxPages === undefined ? {} : { maxPages: options.maxPages }),
+    ...omitUndefined({ maxPages: options.maxPages }),
     maxMediaBytes: options.maxMediaBytes,
     singlePage: options.singlePage,
     keepStale: options.keepStale,
@@ -188,13 +241,11 @@ export const makeArchiveConfig = (options: DocumentationDownloadOptions, provide
  */
 export const writeArchiveConfig = Effect.fn('writeArchiveConfig')(function* (
   rootDirectory: string,
-  config: ArchiveConfig
+  config: ArchiveConfig,
 ) {
   const outputBoundary = yield* makeOutputBoundary(rootDirectory);
-  yield* outputBoundary.writeFile(
-    path.join(rootDirectory, archiveConfigFilename),
-    `${JSON.stringify(config, null, 2)}\n`
-  );
+  const json = yield* encodeIndentedJsonFile(config);
+  yield* outputBoundary.writeFile(path.join(rootDirectory, archiveConfigFilename), json);
 
   // Migrates archives created before the configuration file was renamed.
   yield* outputBoundary.removeFile(path.join(rootDirectory, legacyArchiveConfigFilename));
@@ -217,10 +268,12 @@ const generatedDirectories: ReadonlySet<string> = new Set(['content', 'media']);
 /**
  * Finds every managed archive configuration beneath an output directory.
  *
- * Discovery does not descend into an archive's generated `content/` and `media/` trees, so remote documentation can
- * never plant a configuration that `docsdown update` would then act on.
+ * Discovery does not descend into an archive's generated `content/` and `media/` trees, so remote
+ * documentation can never plant a configuration that `docsdown update` would then act on.
  */
-export const discoverArchiveConfigs = Effect.fn('discoverArchiveConfigs')(function* (outputDirectory: string) {
+export const discoverArchiveConfigs = Effect.fn('discoverArchiveConfigs')(function* (
+  outputDirectory: string,
+) {
   const fileSystem = yield* FileSystem.FileSystem;
   const rootDirectory = path.resolve(outputDirectory);
   if (!(yield* fileSystem.exists(rootDirectory))) {
@@ -236,7 +289,6 @@ export const discoverArchiveConfigs = Effect.fn('discoverArchiveConfigs')(functi
   const discover = (directory: string): Effect.Effect<void, PlatformError.PlatformError> =>
     Effect.gen(function* () {
       const entries = yield* fileSystem.readDirectory(directory);
-
       // Inside an archive, everything except the root config was produced from remote content. A downloaded file
       // named `docsdown.json` must never be mistaken for an archive the user configured.
       const isArchiveRoot = entries.some((entry) => configFilenames.has(entry));
@@ -244,13 +296,15 @@ export const discoverArchiveConfigs = Effect.fn('discoverArchiveConfigs')(functi
       // A not-yet-migrated archive may briefly hold both names; the current one wins.
       const hasCurrentConfig = entries.includes(archiveConfigFilename);
 
-      for (const entry of entries.sort((left, right) => left.localeCompare(right))) {
+      for (const entry of entries.toSorted((left, right) => left.localeCompare(right))) {
         if (isArchiveRoot && generatedDirectories.has(entry)) {
           continue;
         }
 
         // Entries that resolve outside the search root, such as escaping symlinks, are skipped silently.
-        const safePath = yield* outputBoundary.resolveFile(path.join(directory, entry)).pipe(Effect.option);
+        const safePath = yield* outputBoundary
+          .resolveFile(path.join(directory, entry))
+          .pipe(Effect.option);
         if (Option.isNone(safePath)) {
           continue;
         }
@@ -260,13 +314,13 @@ export const discoverArchiveConfigs = Effect.fn('discoverArchiveConfigs')(functi
           yield* discover(safePath.value);
         } else if (
           info.type === 'File' &&
-          (entry === archiveConfigFilename || (entry === legacyArchiveConfigFilename && !hasCurrentConfig))
+          (entry === archiveConfigFilename ||
+            (entry === legacyArchiveConfigFilename && !hasCurrentConfig))
         ) {
           configPaths.push(safePath.value);
         }
       }
     });
-
   yield* discover(rootDirectory);
 
   // Invalid configurations are reported individually instead of stopping discovery.
@@ -275,8 +329,12 @@ export const discoverArchiveConfigs = Effect.fn('discoverArchiveConfigs')(functi
       Effect.flatMap((source) => decodeArchiveConfig(source)),
       Effect.map((config): DiscoveredArchiveConfig => ({ ok: true, path: configPath, config })),
       Effect.catch((error) =>
-        Effect.succeed<DiscoveredArchiveConfig>({ ok: false, path: configPath, message: error.message })
-      )
-    )
+        Effect.succeed<DiscoveredArchiveConfig>({
+          ok: false,
+          path: configPath,
+          message: error.message,
+        }),
+      ),
+    ),
   );
 });

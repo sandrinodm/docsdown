@@ -1,14 +1,32 @@
+import type { RequestListener } from 'node:http';
+
 import { NodeHttpClient, NodeServices } from '@effect/platform-node';
-import { Effect, Layer } from 'effect';
+import { Effect, Layer, Schema } from 'effect';
 import { access, mkdtemp, readFile, rm } from 'node:fs/promises';
-import { createServer, type RequestListener } from 'node:http';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
-import { downloadSite } from './downloader.js';
+
+import { downloadSite } from './downloader.ts';
+import { JsonObject, readJson } from './json.fixture.ts';
 
 const TestLayer = Layer.mergeAll(NodeServices.layer, NodeHttpClient.layerFetch);
 const temporaryDirectories: Array<string> = [];
+
+/**
+ * A Markdown page that links to every kind of media failure, plus media shared between pages.
+ */
+const mediaFailurePage = (heading: string, links = '') =>
+  `# ${heading}\n\n${links}\n\n![Shared](/media/shared.png)\n![HTTP](/media/missing.png)\n![Declared](/media/declared.png)\n![Actual](/media/actual.png)\n`;
+
+/**
+ * The fields of a re-downloaded manifest that the stale-cleanup test checks.
+ */
+const UpdatedManifest = Schema.Struct({
+  status: Schema.String,
+  cleanup: Schema.Struct({ removed: Schema.Array(Schema.String) }),
+});
 
 const listen = async (handler: RequestListener) => {
   const server = createServer(handler);
@@ -28,7 +46,9 @@ const listen = async (handler: RequestListener) => {
     origin: `http://127.0.0.1:${address.port}`,
     close: async () => {
       server.closeAllConnections();
-      await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
+      await new Promise<void>((resolve, reject) => {
+        server.close((error) => (error ? reject(error) : resolve()));
+      });
     },
   };
 };
@@ -46,7 +66,11 @@ const options = (url: string, outputDirectory: string, overrides = {}) => ({
 });
 
 afterEach(async () => {
-  await Promise.all(temporaryDirectories.splice(0).map((directory) => rm(directory, { recursive: true, force: true })));
+  await Promise.all(
+    temporaryDirectories
+      .splice(0)
+      .map((directory) => rm(directory, { recursive: true, force: true })),
+  );
 });
 
 describe('documentation download', () => {
@@ -61,7 +85,7 @@ describe('documentation download', () => {
       if (request.url === '/docs' && request.headers.accept?.startsWith('text/html')) {
         response.writeHead(200, { 'content-type': 'text/html' });
         response.end(
-          '<html><body><nav><a href="/docs/content">Content</a><a href="/docs/child">Child</a><a href="/docs/cdn-cgi/l/email-protection#abc">Email</a></nav><main>Documentation</main></body></html>'
+          '<html><body><nav><a href="/docs/content">Content</a><a href="/docs/child">Child</a><a href="/docs/cdn-cgi/l/email-protection#abc">Email</a></nav><main>Documentation</main></body></html>',
         );
         return;
       }
@@ -83,16 +107,23 @@ describe('documentation download', () => {
     const outputDirectory = await mkdtemp(path.join(tmpdir(), 'docsdown-test-'));
     temporaryDirectories.push(outputDirectory);
     try {
-      const { maxPages: _maxPages, ...unlimitedOptions } = options(`${server.origin}/docs`, outputDirectory);
-      const summary = await downloadSite(unlimitedOptions).pipe(Effect.provide(TestLayer), Effect.runPromise);
-
+      const { maxPages: _maxPages, ...unlimitedOptions } = options(
+        `${server.origin}/docs`,
+        outputDirectory,
+      );
+      const summary = await downloadSite(unlimitedOptions).pipe(
+        Effect.provide(TestLayer),
+        Effect.runPromise,
+      );
       expect(summary.pages).toEqual([
         { url: `${server.origin}/docs`, title: 'Documentation' },
         { url: `${server.origin}/docs/content`, title: 'Content' },
         { url: `${server.origin}/docs/child`, title: 'Child' },
       ]);
       expect(summary.failures).toEqual([]);
-      expect(await readFile(path.join(summary.rootDirectory, 'content', 'docs.md'), 'utf8')).not.toContain('[Child]');
+      expect(
+        await readFile(path.join(summary.rootDirectory, 'content', 'docs.md'), 'utf8'),
+      ).not.toContain('[Child]');
     } finally {
       await server.close();
     }
@@ -108,7 +139,9 @@ describe('documentation download', () => {
 
       if (request.url === '/docs') {
         response.writeHead(200, { 'content-type': 'text/html' });
-        response.end('<html><body><main><h1>Documentation</h1><img src="/diagram.png"></main></body></html>');
+        response.end(
+          '<html><body><main><h1>Documentation</h1><img src="/diagram.png"></main></body></html>',
+        );
         return;
       }
 
@@ -123,14 +156,17 @@ describe('documentation download', () => {
     const outputDirectory = await mkdtemp(path.join(tmpdir(), 'docsdown-test-'));
     temporaryDirectories.push(outputDirectory);
     try {
-      const summary = await downloadSite(options(`${server.origin}/docs`, outputDirectory, { singlePage: true })).pipe(
-        Effect.provide(TestLayer),
-        Effect.runPromise
-      );
-
+      const summary = await downloadSite(
+        options(`${server.origin}/docs`, outputDirectory, { singlePage: true }),
+      ).pipe(Effect.provide(TestLayer), Effect.runPromise);
       expect(summary.mediaDownloaded).toBe(1);
-      expect(await readFile(path.join(summary.rootDirectory, 'content', 'docs.md'), 'utf8')).toContain('diagram.png');
-      const manifest = JSON.parse(await readFile(path.join(summary.rootDirectory, 'manifest.json'), 'utf8'));
+      expect(
+        await readFile(path.join(summary.rootDirectory, 'content', 'docs.md'), 'utf8'),
+      ).toContain('diagram.png');
+      const manifest = await readJson(
+        JsonObject,
+        path.join(summary.rootDirectory, 'manifest.json'),
+      );
       expect(manifest.strategies).toMatchObject({ 'html-conversion': 1, 'markdown-suffix': 0 });
     } finally {
       await server.close();
@@ -158,7 +194,7 @@ describe('documentation download', () => {
       if (request.url === '/en/start/') {
         response.writeHead(200, { 'content-type': 'text/html' });
         response.end(
-          '<html><body><main><h1>Start</h1><a href="/en/guide">Guide</a><a href="/en/broken/">Broken refresh</a><a href="/en/external/">External refresh</a><a href="/en/ftp/">FTP refresh</a><a href="mailto:docs@example.com">Email</a></main></body></html>'
+          '<html><body><main><h1>Start</h1><a href="/en/guide">Guide</a><a href="/en/broken/">Broken refresh</a><a href="/en/external/">External refresh</a><a href="/en/ftp/">FTP refresh</a><a href="mailto:docs@example.com">Email</a></main></body></html>',
         );
         return;
       }
@@ -172,7 +208,7 @@ describe('documentation download', () => {
       if (request.url === '/en/broken/') {
         response.writeHead(200, { 'content-type': 'text/html' });
         response.end(
-          '<html><head><meta http-equiv="refresh" content="0;url=http://["></head><body><main><h1>Broken refresh</h1></main></body></html>'
+          '<html><head><meta http-equiv="refresh" content="0;url=http://["></head><body><main><h1>Broken refresh</h1></main></body></html>',
         );
         return;
       }
@@ -180,7 +216,7 @@ describe('documentation download', () => {
       if (request.url === '/en/external/') {
         response.writeHead(200, { 'content-type': 'text/html' });
         response.end(
-          '<html><head><meta http-equiv="refresh" content="0;url=https://example.com/"></head><body><main><h1>External refresh</h1></main></body></html>'
+          '<html><head><meta http-equiv="refresh" content="0;url=https://example.com/"></head><body><main><h1>External refresh</h1></main></body></html>',
         );
         return;
       }
@@ -188,7 +224,7 @@ describe('documentation download', () => {
       if (request.url === '/en/ftp/') {
         response.writeHead(200, { 'content-type': 'text/html' });
         response.end(
-          '<html><head><meta http-equiv="refresh" content="0;url=ftp://example.com/"></head><body><main><h1>FTP refresh</h1></main></body></html>'
+          '<html><head><meta http-equiv="refresh" content="0;url=ftp://example.com/"></head><body><main><h1>FTP refresh</h1></main></body></html>',
         );
         return;
       }
@@ -200,9 +236,8 @@ describe('documentation download', () => {
     try {
       const summary = await downloadSite(options(`${server.origin}/en/`, outputDirectory)).pipe(
         Effect.provide(TestLayer),
-        Effect.runPromise
+        Effect.runPromise,
       );
-
       expect(summary.pages).toEqual([
         { url: `${server.origin}/en/`, title: 'Start' },
         { url: `${server.origin}/en/guide`, title: 'Guide' },
@@ -210,7 +245,9 @@ describe('documentation download', () => {
         { url: `${server.origin}/en/external/`, title: 'External refresh' },
         { url: `${server.origin}/en/ftp/`, title: 'FTP refresh' },
       ]);
-      expect(await readFile(path.join(summary.rootDirectory, 'content', 'en.md'), 'utf8')).toContain('# Start');
+      expect(
+        await readFile(path.join(summary.rootDirectory, 'content', 'en.md'), 'utf8'),
+      ).toContain('# Start');
     } finally {
       await server.close();
     }
@@ -220,7 +257,9 @@ describe('documentation download', () => {
     const server = await listen((request, response) => {
       if (request.url === '/docs.md') {
         response.writeHead(200, { 'content-type': 'text/markdown' });
-        response.end('# Docs\n\n[Guide](/docs/guide/#setup) and [Reference](/docs/reference/index.html)\n');
+        response.end(
+          '# Docs\n\n[Guide](/docs/guide/#setup) and [Reference](/docs/reference/index.html)\n',
+        );
         return;
       }
 
@@ -241,17 +280,17 @@ describe('documentation download', () => {
     const outputDirectory = await mkdtemp(path.join(tmpdir(), 'docsdown-test-'));
     temporaryDirectories.push(outputDirectory);
     try {
-      const summary = await downloadSite(options(`${server.origin}/docs`, outputDirectory, { singlePage: false })).pipe(
-        Effect.provide(TestLayer),
-        Effect.runPromise
-      );
-
+      const summary = await downloadSite(
+        options(`${server.origin}/docs`, outputDirectory, { singlePage: false }),
+      ).pipe(Effect.provide(TestLayer), Effect.runPromise);
       expect(summary.pages.map((page) => page.title)).toEqual(['Docs', 'Guide', 'Reference']);
       const content = path.join(summary.rootDirectory, 'content');
       const docs = await readFile(path.join(content, 'docs.md'), 'utf8');
       expect(docs).toContain('[Guide](./docs/guide.md#setup)');
       expect(docs).toContain('[Reference](./docs/reference.md)');
-      expect(await readFile(path.join(content, 'docs', 'guide.md'), 'utf8')).toContain('[Back](../docs.md)');
+      expect(await readFile(path.join(content, 'docs', 'guide.md'), 'utf8')).toContain(
+        '[Back](../docs.md)',
+      );
       await access(path.join(content, 'docs', 'reference.md'));
     } finally {
       await server.close();
@@ -275,7 +314,7 @@ describe('documentation download', () => {
       if (request.url === '/html') {
         response.writeHead(200, { 'content-type': 'text/html' });
         response.end(
-          '<html><head><title>HTML Docs</title></head><body><main><p>Converted page.</p><a href="/html/next">Next</a></main></body></html>'
+          '<html><head><title>HTML Docs</title></head><body><main><p>Converted page.</p><a href="/html/next">Next</a></main></body></html>',
         );
         return;
       }
@@ -286,15 +325,17 @@ describe('documentation download', () => {
     temporaryDirectories.push(outputDirectory);
     try {
       const summary = await downloadSite(
-        options(`${server.origin}/html`, outputDirectory, { maxPages: 1, verbose: true })
+        options(`${server.origin}/html`, outputDirectory, { maxPages: 1, verbose: true }),
       ).pipe(Effect.provide(TestLayer), Effect.runPromise);
-
       expect(summary.rootDirectory).toBe(path.resolve(outputDirectory));
       expect(summary.truncated).toBe(true);
       const page = await readFile(path.join(summary.rootDirectory, 'content', 'html.md'), 'utf8');
       expect(page).toContain('download_strategy: "html-conversion"');
       expect(page).toContain('title: "HTML Docs"');
-      const manifest = JSON.parse(await readFile(path.join(summary.rootDirectory, 'manifest.json'), 'utf8'));
+      const manifest = await readJson(
+        JsonObject,
+        path.join(summary.rootDirectory, 'manifest.json'),
+      );
       expect(manifest.strategies).toEqual({
         'markdown-suffix': 0,
         'markdown-content-negotiation': 0,
@@ -319,11 +360,9 @@ describe('documentation download', () => {
     const outputDirectory = await mkdtemp(path.join(tmpdir(), 'docsdown-test-'));
     temporaryDirectories.push(outputDirectory);
     try {
-      const summary = await downloadSite(options(`${server.origin}/plain`, outputDirectory, { singlePage: true })).pipe(
-        Effect.provide(TestLayer),
-        Effect.runPromise
-      );
-
+      const summary = await downloadSite(
+        options(`${server.origin}/plain`, outputDirectory, { singlePage: true }),
+      ).pipe(Effect.provide(TestLayer), Effect.runPromise);
       expect(summary.pages).toEqual([{ url: `${server.origin}/plain`, title: 'plain' }]);
       const page = await readFile(path.join(summary.rootDirectory, 'content', 'plain.md'), 'utf8');
       expect(page).toContain('content_type: "unknown"');
@@ -352,12 +391,11 @@ describe('documentation download', () => {
     const outputDirectory = await mkdtemp(path.join(tmpdir(), 'docsdown-test-'));
     temporaryDirectories.push(outputDirectory);
     try {
-      const root = await downloadSite(options(`${server.origin}/`, outputDirectory, { singlePage: true })).pipe(
-        Effect.provide(TestLayer),
-        Effect.runPromise
-      );
+      const root = await downloadSite(
+        options(`${server.origin}/`, outputDirectory, { singlePage: true }),
+      ).pipe(Effect.provide(TestLayer), Effect.runPromise);
       const extensionOnly = await downloadSite(
-        options(`${server.origin}/.md`, outputDirectory, { singlePage: true })
+        options(`${server.origin}/.md`, outputDirectory, { singlePage: true }),
       ).pipe(Effect.provide(TestLayer), Effect.runPromise);
 
       expect(root.pages[0]?.title).toBe('127.0.0.1');
@@ -369,18 +407,21 @@ describe('documentation download', () => {
   });
 
   it('records page and every kind of media failure while deduplicating shared media', async () => {
-    const body = (heading: string, links = '') =>
-      `# ${heading}\n\n${links}\n\n![Shared](/media/shared.png)\n![HTTP](/media/missing.png)\n![Declared](/media/declared.png)\n![Actual](/media/actual.png)\n`;
     const server = await listen((request, response) => {
       if (request.url === '/docs.md') {
         response.writeHead(200, { 'content-type': 'text/markdown' });
-        response.end(body('Root', '[Child](/docs/child) [Broken](/docs/broken) [Outside](/elsewhere)'));
+        response.end(
+          mediaFailurePage(
+            'Root',
+            '[Child](/docs/child) [Broken](/docs/broken) [Outside](/elsewhere)',
+          ),
+        );
         return;
       }
 
       if (request.url === '/docs/child.md') {
         response.writeHead(200, { 'content-type': 'application/x-markdown' });
-        response.end(body('Child', '[Root](/docs)'));
+        response.end(mediaFailurePage('Child', '[Root](/docs)'));
         return;
       }
 
@@ -413,9 +454,8 @@ describe('documentation download', () => {
           concurrency: 1,
           maxMediaBytes: 4,
           verbose: true,
-        })
+        }),
       ).pipe(Effect.provide(TestLayer), Effect.runPromise);
-
       expect(summary.pagesDownloaded).toBe(2);
       expect(summary.mediaDownloaded).toBe(1);
       expect(summary.failures).toEqual([
@@ -434,24 +474,26 @@ describe('documentation download', () => {
 
   it('deduplicates website resources by URL rather than colliding destination', async () => {
     const mediaRequests = new Map<string, number>();
+    const dashServed = Promise.withResolvers<void>();
     const server = await listen((request, response) => {
       if (request.url === '/docs.md') {
         response.writeHead(200, { 'content-type': 'text/markdown' });
         response.end(
-          '# Root\n\n[Colon](/docs/a:b) [Dash](/docs/a-b)\n\n![Missing](/media/a:b.png) ![Saved](/media/a-b.png) ![Saved again](/media/a-b.png)\n'
+          '# Root\n\n[Colon](/docs/a:b) [Dash](/docs/a-b)\n\n![Missing](/media/a:b.png) ![Saved](/media/a-b.png) ![Saved again](/media/a-b.png)\n',
         );
         return;
       }
 
       if (request.url === '/docs/a:b.md') {
         response.writeHead(200, { 'content-type': 'text/markdown' });
-        setTimeout(() => response.end('# Colon\n'), 20);
+        // Answer only once the Dash page has been served, so it is archived first.
+        void dashServed.promise.then(() => response.end('# Colon\n'));
         return;
       }
 
       if (request.url === '/docs/a-b.md') {
         response.writeHead(200, { 'content-type': 'text/markdown' });
-        response.end('# Dash\n');
+        response.end('# Dash\n', () => dashServed.resolve());
         return;
       }
 
@@ -474,9 +516,8 @@ describe('documentation download', () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
     try {
       const summary = await downloadSite(
-        options(`${server.origin}/docs`, outputDirectory, { concurrency: 2, verbose: true })
+        options(`${server.origin}/docs`, outputDirectory, { concurrency: 2, verbose: true }),
       ).pipe(Effect.provide(TestLayer), Effect.runPromise);
-
       expect(summary.pagesDownloaded).toBe(3);
       expect(summary.mediaDownloaded).toBe(1);
       expect(summary.pages).toEqual([
@@ -484,16 +525,21 @@ describe('documentation download', () => {
         { url: `${server.origin}/docs/a:b`, title: 'Colon' },
         { url: `${server.origin}/docs/a-b`, title: 'Dash' },
       ]);
-      expect(summary.failures).toEqual([{ url: `${server.origin}/media/a:b.png`, message: 'HTTP 404' }]);
+      expect(summary.failures).toEqual([
+        { url: `${server.origin}/media/a:b.png`, message: 'HTTP 404' },
+      ]);
       expect(mediaRequests).toEqual(
         new Map([
           ['/media/a:b.png', 1],
           ['/media/a-b.png', 1],
-        ])
+        ]),
       );
       expect(log).toHaveBeenCalledWith(`Skipped media ${server.origin}/media/a:b.png: HTTP 404`);
 
-      const manifest = JSON.parse(await readFile(path.join(summary.rootDirectory, 'manifest.json'), 'utf8'));
+      const manifest = await readJson(
+        JsonObject,
+        path.join(summary.rootDirectory, 'manifest.json'),
+      );
       expect(manifest.pages).toEqual([
         { url: `${server.origin}/docs`, title: 'Root' },
         { url: `${server.origin}/docs/a-b`, title: 'Dash' },
@@ -501,14 +547,19 @@ describe('documentation download', () => {
       ]);
       expect(manifest.files).toEqual(
         expect.arrayContaining([
-          expect.objectContaining({ path: 'content/docs/a-b.md', url: `${server.origin}/docs/a-b` }),
+          expect.objectContaining({
+            path: 'content/docs/a-b.md',
+            url: `${server.origin}/docs/a-b`,
+          }),
           expect.objectContaining({
             path: expect.stringMatching(/media\/[^/]+\/media\/a-b\.png$/),
             url: `${server.origin}/media/a-b.png`,
           }),
-        ])
+        ]),
       );
-      expect(await readFile(path.join(summary.rootDirectory, 'content', 'docs', 'a-b.md'), 'utf8')).toContain('# Dash');
+      expect(
+        await readFile(path.join(summary.rootDirectory, 'content', 'docs', 'a-b.md'), 'utf8'),
+      ).toContain('# Dash');
     } finally {
       log.mockRestore();
       await server.close();
@@ -523,8 +574,8 @@ describe('documentation download', () => {
       await expect(
         downloadSite(options(`${server.origin}/offline`, outputDirectory)).pipe(
           Effect.provide(TestLayer),
-          Effect.runPromise
-        )
+          Effect.runPromise,
+        ),
       ).rejects.toThrow(`No pages could be downloaded from ${server.origin}/offline`);
     } finally {
       await server.close();
@@ -536,7 +587,7 @@ describe('documentation download', () => {
       if (request.url === '/llms.txt') {
         response.writeHead(200, { 'content-type': 'text/plain' });
         response.end(
-          '# Root index\n\n## Docs\n- [Root page](./docs/from-root)\n- [Outside page](/outside)\n- [External page](https://outside.example/docs)\n- [Media](/docs/image.png)\n- [Ignored infrastructure](/docs/cdn-cgi/l/email-protection)\n'
+          '# Root index\n\n## Docs\n- [Root page](./docs/from-root)\n- [Outside page](/outside)\n- [External page](https://outside.example/docs)\n- [Media](/docs/image.png)\n- [Ignored infrastructure](/docs/cdn-cgi/l/email-protection)\n',
         );
         return;
       }
@@ -550,25 +601,27 @@ describe('documentation download', () => {
       if (request.url === '/docs/llms.txt') {
         response.writeHead(200, { 'content-type': 'text/markdown' });
         response.end(
-          '# Scoped index\n\n## Guides\n- [Scoped page](./from-scope)\n- [Root again](/docs/from-root)\n- [Outside again](../outside)\n- [External again](https://outside.example/docs)\n'
+          '# Scoped index\n\n## Guides\n- [Scoped page](./from-scope)\n- [Root again](/docs/from-root)\n- [Outside again](../outside)\n- [External again](https://outside.example/docs)\n',
         );
         return;
       }
 
       if (request.url === '/docs/llms-full.txt') {
         response.writeHead(200, { 'content-type': 'text/plain' });
-        response.end('# Scoped full index\nSource: ./from-scope-full\n\n[Content link](/docs/not-a-boundary)\n');
+        response.end(
+          '# Scoped full index\nSource: ./from-scope-full\n\n[Content link](/docs/not-a-boundary)\n',
+        );
         return;
       }
 
-      const titles: Readonly<Record<string, string>> = {
-        '/docs.md': 'Documentation',
-        '/docs/from-root.md': 'From root',
-        '/docs/from-root-full.md': 'From root full',
-        '/docs/from-scope.md': 'From scope',
-        '/docs/from-scope-full.md': 'From scope full',
-      };
-      const title = request.url ? titles[request.url] : undefined;
+      const titles = new Map([
+        ['/docs.md', 'Documentation'],
+        ['/docs/from-root.md', 'From root'],
+        ['/docs/from-root-full.md', 'From root full'],
+        ['/docs/from-scope.md', 'From scope'],
+        ['/docs/from-scope-full.md', 'From scope full'],
+      ]);
+      const title = request.url ? titles.get(request.url) : undefined;
       if (title) {
         response.writeHead(200, { 'content-type': 'text/markdown' });
         response.end(`# ${title}\n`);
@@ -583,9 +636,8 @@ describe('documentation download', () => {
     try {
       const summary = await downloadSite(options(`${server.origin}/docs`, outputDirectory)).pipe(
         Effect.provide(TestLayer),
-        Effect.runPromise
+        Effect.runPromise,
       );
-
       expect(summary.pages.map((page) => page.title)).toEqual([
         'Documentation',
         'From root',
@@ -596,20 +648,32 @@ describe('documentation download', () => {
       expect(summary.pagesDownloaded).toBe(5);
       expect(summary.indexesDownloaded).toBe(4);
       expect(summary.failures).toEqual([]);
-      expect(warn.mock.calls.map(([message]) => message)).toEqual([
+      expect(warn.mock.calls.map(([message]) => String(message))).toEqual([
         `Skipped LLM index reference ${server.origin}/outside from ${server.origin}/llms.txt: outside allowed path /docs`,
         `Skipped LLM index reference https://outside.example/docs from ${server.origin}/llms.txt: outside allowed origin ${server.origin}`,
       ]);
       expect(await readFile(path.join(summary.rootDirectory, 'content', 'llms.txt'), 'utf8')).toBe(
-        '# Root index\n\n## Docs\n- [Root page](./docs/from-root)\n- [Outside page](/outside)\n- [External page](https://outside.example/docs)\n- [Media](/docs/image.png)\n- [Ignored infrastructure](/docs/cdn-cgi/l/email-protection)\n'
+        '# Root index\n\n## Docs\n- [Root page](./docs/from-root)\n- [Outside page](/outside)\n- [External page](https://outside.example/docs)\n- [Media](/docs/image.png)\n- [Ignored infrastructure](/docs/cdn-cgi/l/email-protection)\n',
       );
-      expect(await readFile(path.join(summary.rootDirectory, 'content', 'docs', 'llms-full.txt'), 'utf8')).toBe(
-        '# Scoped full index\nSource: ./from-scope-full\n\n[Content link](/docs/not-a-boundary)\n'
+      expect(
+        await readFile(
+          path.join(summary.rootDirectory, 'content', 'docs', 'llms-full.txt'),
+          'utf8',
+        ),
+      ).toBe(
+        '# Scoped full index\nSource: ./from-scope-full\n\n[Content link](/docs/not-a-boundary)\n',
       );
-      const manifest = JSON.parse(await readFile(path.join(summary.rootDirectory, 'manifest.json'), 'utf8'));
+      const manifest = await readJson(
+        JsonObject,
+        path.join(summary.rootDirectory, 'manifest.json'),
+      );
       expect(manifest.files).toEqual(
         expect.arrayContaining([
-          expect.objectContaining({ path: 'content/llms.txt', kind: 'index', url: `${server.origin}/llms.txt` }),
+          expect.objectContaining({
+            path: 'content/llms.txt',
+            kind: 'index',
+            url: `${server.origin}/llms.txt`,
+          }),
           expect.objectContaining({
             path: 'content/llms-full.txt',
             kind: 'index',
@@ -625,10 +689,10 @@ describe('documentation download', () => {
             kind: 'index',
             url: `${server.origin}/docs/llms-full.txt`,
           }),
-        ])
+        ]),
       );
       expect(manifest.pages).not.toEqual(
-        expect.arrayContaining([expect.objectContaining({ url: expect.stringContaining('llms') })])
+        expect.arrayContaining([expect.objectContaining({ url: expect.stringContaining('llms') })]),
       );
     } finally {
       warn.mockRestore();
@@ -650,7 +714,7 @@ describe('documentation download', () => {
         response.end(
           includeLinkedContent
             ? '# Documentation\n\n[Guide](/docs/guide)\n\n![Diagram](/media/diagram.png)\n'
-            : '# Documentation\n\nThe old guide and diagram are gone.\n'
+            : '# Documentation\n\nThe old guide and diagram are gone.\n',
         );
         return;
       }
@@ -689,7 +753,6 @@ describe('documentation download', () => {
       const outputDirectory = await mkdtemp(path.join(tmpdir(), 'docsdown-test-'));
       temporaryDirectories.push(outputDirectory);
       const origin = `http://127.0.0.1:${address.port}`;
-
       const summary = await downloadSite({
         url: `${origin}/docs`,
         outputDirectory,
@@ -700,14 +763,22 @@ describe('documentation download', () => {
         keepStale: false,
         verbose: false,
       }).pipe(Effect.provide(TestLayer), Effect.runPromise);
-
       expect(summary.pagesDownloaded).toBe(2);
       expect(summary.mediaDownloaded).toBe(1);
       expect(summary.failures).toEqual([]);
 
-      const rootPage = await readFile(path.join(summary.rootDirectory, 'content', 'docs.md'), 'utf8');
-      const guidePage = await readFile(path.join(summary.rootDirectory, 'content', 'docs', 'guide.md'), 'utf8');
-      const manifest = JSON.parse(await readFile(path.join(summary.rootDirectory, 'manifest.json'), 'utf8'));
+      const rootPage = await readFile(
+        path.join(summary.rootDirectory, 'content', 'docs.md'),
+        'utf8',
+      );
+      const guidePage = await readFile(
+        path.join(summary.rootDirectory, 'content', 'docs', 'guide.md'),
+        'utf8',
+      );
+      const manifest = await readJson(
+        JsonObject,
+        path.join(summary.rootDirectory, 'manifest.json'),
+      );
 
       expect(rootPage).toContain('download_strategy: "markdown-content-negotiation"');
       expect(rootPage).toContain('[Guide](./docs/guide.md)');
@@ -733,14 +804,20 @@ describe('documentation download', () => {
         keepStale: false,
         verbose: false,
       }).pipe(Effect.provide(TestLayer), Effect.runPromise);
-
       expect(updated.filesRemoved).toBe(2);
-      await expect(access(path.join(summary.rootDirectory, 'content', 'docs', 'guide.md'))).rejects.toThrow();
       await expect(
-        access(path.join(summary.rootDirectory, `media/127.0.0.1-${address.port}/media/diagram.png`))
-      ).rejects.toThrow();
+        access(path.join(summary.rootDirectory, 'content', 'docs', 'guide.md')),
+      ).rejects.toThrow('ENOENT');
+      await expect(
+        access(
+          path.join(summary.rootDirectory, `media/127.0.0.1-${address.port}/media/diagram.png`),
+        ),
+      ).rejects.toThrow('ENOENT');
 
-      const updatedManifest = JSON.parse(await readFile(path.join(summary.rootDirectory, 'manifest.json'), 'utf8'));
+      const updatedManifest = await readJson(
+        UpdatedManifest,
+        path.join(summary.rootDirectory, 'manifest.json'),
+      );
       expect(updatedManifest.status).toBe('success');
       expect(updatedManifest.cleanup.removed).toEqual([
         'content/docs/guide.md',
@@ -748,7 +825,9 @@ describe('documentation download', () => {
       ]);
     } finally {
       server.closeAllConnections();
-      await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
+      await new Promise<void>((resolve, reject) => {
+        server.close((error) => (error ? reject(error) : resolve()));
+      });
     }
   });
 });

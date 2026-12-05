@@ -1,299 +1,369 @@
-import * as path from 'node:path';
-import { load } from 'cheerio';
 import { Console, Effect, Result } from 'effect';
-import * as HttpClient from 'effect/http/HttpClient';
-import { runArchive } from './archive-run.js';
-import { DownloadError, parseInput } from './errors.js';
-import { extractLlmsIndexLinks, llmsIndexCandidates, looksLikeLlmsIndex } from './llms-index.js';
-import { localizeDocument, resolveHttpReference, type LocalizationPolicy } from './markdown.js';
+import * as path from 'node:path';
+
+import type { ArchiveRecorder } from './archive-run.ts';
+import type { CrawlFrontier } from './crawl-frontier.ts';
+import type { LocalizationPolicy } from './markdown.ts';
+import type { DownloadOptions } from './providers.ts';
+import type { DocumentStrategy } from './website-fetch.ts';
+
+import { runArchive } from './archive-run.ts';
+import { makeCrawlFrontier, pageDestination } from './crawl-frontier.ts';
+import { DownloadError, parseInput } from './errors.ts';
+import { localizeDocument } from './markdown.ts';
+import { omitUndefined } from './omit-undefined.ts';
+import { packageUserAgent } from './package.ts';
 import {
   isInScope,
   isMediaUrl,
-  markdownSuffixUrl,
   mediaFilePath,
   normalizeUrl,
   pageFilePath,
   safeDecode,
   scopePathFor,
-} from './paths.js';
-import { packageUserAgent } from './package.js';
-import type { DownloadOptions, DownloadStrategy } from './providers.js';
+} from './paths.ts';
+import {
+  discoverHtmlLinks,
+  discoverLlmsIndexes,
+  extractHtmlLinks,
+  fetchDocument,
+  htmlRefreshTarget,
+} from './website-fetch.ts';
 
 /**
- * Ordered acquisition strategies from lossless native Markdown to converted HTML.
+ * Accept header sent for page media: images and video first, anything else as a last resort.
  */
-type DocumentStrategy = Exclude<DownloadStrategy, 'github-raw'>;
+const MEDIA_ACCEPT = 'image/*,video/*,*/*;q=0.1';
 
 /**
- * Successful source response selected for one documentation page.
+ * A page file extension at the end of a URL segment, dropped from derived titles.
  */
-interface DocumentSource {
-  /**
-   * Unmodified response body supplied to the Markdown normalization pipeline.
-   */
-  readonly body: string;
-
-  /**
-   * Lower-cased response content type retained for archive provenance.
-   */
-  readonly contentType: string;
-
-  /**
-   * Probe that produced the selected response.
-   */
-  readonly strategy: DocumentStrategy;
-}
+const PAGE_EXTENSION_PATTERN = /\.(?:html?|md|markdown)$/i;
 
 /**
- * Minimal text response retained across document probes.
+ * Runs of dashes and underscores, which become spaces in derived titles.
  */
-interface HttpTextResponse {
-  /**
-   * HTTP status code used to determine whether the probe succeeded.
-   */
-  readonly status: number;
-
-  /**
-   * Normalized content type used to distinguish Markdown from HTML.
-   */
-  readonly contentType: string;
-
-  /**
-   * Decoded response text.
-   */
-  readonly body: string;
-}
+const WORD_SEPARATOR_PATTERN = /[-_]+/g;
 
 /**
- * Successfully discovered LLM index plus the page references extracted from its structural entries.
+ * The strategies a website archive always reports, even when no page used them.
  */
-interface LlmsIndexResult {
+const WEBSITE_STRATEGIES: ReadonlyArray<DocumentStrategy> = [
+  'markdown-suffix',
+  'markdown-content-negotiation',
+  'html-conversion',
+];
+
+/**
+ * State shared by the steps of one website download.
+ */
+type SiteCrawl = {
   /**
-   * Conventional index filename, retained at the corresponding archive path.
+   * Options the download was started with.
    */
-  readonly filename: 'llms.txt' | 'llms-full.txt';
+  readonly options: DownloadOptions;
 
   /**
-   * Canonical source URL.
+   * Normalized URL the crawl starts from.
    */
-  readonly url: URL;
+  readonly startUrl: URL;
 
   /**
-   * Unmodified remote content written to the archive.
+   * Path prefix every crawled page must stay within.
    */
-  readonly body: string;
+  readonly scopePath: string;
 
   /**
-   * Structured page references contributed to crawl discovery.
+   * Absolute archive directory.
    */
-  readonly links: ReadonlyArray<URL>;
-}
+  readonly rootDirectory: string;
 
-/**
- * Executes one textual HTTP request with the package user agent and caller-selected accept header.
- */
-const requestText = Effect.fnUntraced(function* (url: URL, accept: string) {
-  const response = yield* HttpClient.get(url, { headers: { accept, 'user-agent': packageUserAgent } });
-  const body = yield* response.text;
+  /**
+   * Pages waiting to be crawled.
+   */
+  readonly frontier: CrawlFrontier;
 
-  return {
-    status: response.status,
-    contentType: response.headers['content-type']?.toLowerCase() ?? '',
-    body,
-  } satisfies HttpTextResponse;
-});
+  /**
+   * Where localized pages and media are written.
+   */
+  readonly localizationPolicy: LocalizationPolicy;
 
-/**
- * Converts transport and response-body failures into a missing probe so fallback strategies can continue.
- */
-const optionalRequestText = (url: URL, accept: string) =>
-  requestText(url, accept).pipe(Effect.catch(() => Effect.succeed(undefined)));
-
-/**
- * Narrows optional probe responses to the HTTP success range.
- */
-const isSuccess = (response: HttpTextResponse | undefined): response is HttpTextResponse =>
-  response !== undefined && response.status >= 200 && response.status < 300;
-
-/**
- * Probes optional root and selected-scope LLM indexes without turning absence into a crawl failure.
- */
-const discoverLlmsIndexes = Effect.fnUntraced(function* (startUrl: URL, scopePath: string, concurrency: number) {
-  const responses = yield* Effect.forEach(
-    llmsIndexCandidates(startUrl, scopePath),
-    (candidate) =>
-      optionalRequestText(candidate.url, 'text/markdown, text/plain;q=0.9').pipe(
-        Effect.map((response) => ({ ...candidate, response }))
-      ),
-    { concurrency }
-  );
-
-  const indexes: Array<LlmsIndexResult> = [];
-  for (const { filename, url, response } of responses) {
-    // Soft-404 pages return 200 with HTML, so the body itself must look like an index.
-    if (!isSuccess(response) || !looksLikeLlmsIndex(response.body)) {
-      continue;
-    }
-
-    indexes.push({ filename, url, body: response.body, links: extractLlmsIndexLinks(response.body, url, filename) });
-  }
-
-  return indexes;
-});
-
-/**
- * Recognizes registered and conventional Markdown response media types.
- */
-const isMarkdownContentType = (contentType: string): boolean =>
-  /(?:text|application)\/(?:x-)?markdown\b/.test(contentType);
-
-/**
- * Detects complete HTML documents without misclassifying ordinary Markdown that embeds small HTML fragments.
- */
-const looksLikeHtml = (body: string): boolean => /<!doctype\s+html|<html[\s>]|<body[\s>]/i.test(body.slice(0, 2_000));
-
-/**
- * Detects unresolved image variables that require the rendered HTML representation.
- */
-const hasImagePlaceholders = (body: string): boolean => /\{__img\d+\}/u.test(body);
-
-/**
- * Pairs a successful probe response with the strategy that produced it.
- */
-const documentSource = (response: HttpTextResponse, strategy: DocumentStrategy): DocumentSource => ({
-  body: response.body,
-  contentType: response.contentType,
-  strategy,
-});
-
-/**
- * Whether a response body is usable Markdown rather than an HTML page or an unrendered template.
- *
- * Plain-text bodies count as Markdown because many documentation hosts serve `.md` files as `text/plain`.
- */
-const isUsableMarkdown = (response: HttpTextResponse, requireMarkdownContentType: boolean): boolean => {
-  const declaredMarkdown = isMarkdownContentType(response.contentType);
-  const looksLikeMarkdown = declaredMarkdown || (!requireMarkdownContentType && !looksLikeHtml(response.body));
-  return looksLikeMarkdown && !hasImagePlaceholders(response.body);
+  /**
+   * Reserves the next media order, so media keep the order in which pages referenced them.
+   */
+  readonly nextMediaOrder: () => number;
 };
 
 /**
- * Selects the best available representation of a page, trying each strategy in order:
+ * Archives one documentation subtree, localizes its media, and finalizes safe ownership metadata.
  *
- * 1. `page.md`, accepting Markdown or non-HTML plain text.
- * 2. The page itself with `Accept: text/markdown`, accepting only a Markdown content type.
- * 3. The page itself as HTML, which is converted unless the server answered with Markdown after all.
+ * Cleanup occurs only after a failure-free, untruncated crawl. The returned Effect requires
+ * filesystem and HTTP adapters, and fails with an `InvalidOptionsError` for a malformed URL or a
+ * `DownloadError` when no page could be downloaded.
  */
-const fetchDocument = Effect.fn('fetchDocument')(function* (url: URL) {
-  const suffixResponse = yield* optionalRequestText(
-    markdownSuffixUrl(url),
-    'text/markdown, text/plain;q=0.9, text/html;q=0.2'
+export const downloadSite = Effect.fn('downloadSite')(function* (options: DownloadOptions) {
+  const startUrl = yield* parseInput(() => normalizeUrl(options.url));
+  const crawl = makeSiteCrawl(options, startUrl);
+  return yield* runArchive(
+    omitUndefined({
+      provider: 'website' as const,
+      source: startUrl.href,
+      scopePath: crawl.scopePath,
+      scopePaths: [crawl.scopePath],
+      outputDirectory: crawl.rootDirectory,
+      concurrency: options.concurrency,
+      maxMediaBytes: options.maxMediaBytes,
+      cleanupEnabled: !options.keepStale,
+      strategyKeys: WEBSITE_STRATEGIES,
+      onMediaFailure: options.verbose ? reportMediaFailure : undefined,
+    }),
+    (archive) => crawlSite(crawl, archive),
   );
-  if (isSuccess(suffixResponse) && isUsableMarkdown(suffixResponse, false)) {
-    return documentSource(suffixResponse, 'markdown-suffix');
+});
+
+/**
+ * Builds the shared crawl state for a download starting at `startUrl`.
+ */
+const makeSiteCrawl = (options: DownloadOptions, startUrl: URL): SiteCrawl => {
+  const scopePath = scopePathFor(startUrl);
+  const rootDirectory = path.resolve(options.outputDirectory);
+  let mediaOrder = 0;
+  return {
+    options,
+    startUrl,
+    scopePath,
+    rootDirectory,
+    frontier: makeCrawlFrontier(startUrl, scopePath),
+    localizationPolicy: {
+      pageFile: (url) =>
+        isInScope(url, startUrl, scopePath) && !isMediaUrl(url)
+          ? pageDestination(rootDirectory, url)
+          : undefined,
+      mediaFile: (url) => mediaFilePath(rootDirectory, url),
+    },
+    nextMediaOrder: () => mediaOrder++,
+  };
+};
+
+/**
+ * Reports recoverable media failures without changing the run result.
+ */
+const reportMediaFailure = (failure: { readonly url: string; readonly message: string }) =>
+  Console.log(`Skipped media ${failure.url}: ${failure.message}`);
+
+/**
+ * Crawls the site into `archive`: first the `llms.txt` indexes, then pages in breadth-first batches
+ * where the links found in one batch feed the next.
+ *
+ * Fails with a `DownloadError` when no page could be downloaded.
+ */
+const crawlSite = Effect.fnUntraced(function* (crawl: SiteCrawl, archive: ArchiveRecorder) {
+  const { options, frontier, startUrl } = crawl;
+  if (!options.singlePage) {
+    yield* archiveLlmsIndexes(crawl, archive);
   }
 
-  const negotiatedResponse = yield* optionalRequestText(url, 'text/markdown');
-  if (isSuccess(negotiatedResponse) && isUsableMarkdown(negotiatedResponse, true)) {
-    return documentSource(negotiatedResponse, 'markdown-content-negotiation');
+  let hasSuccessfulPage = false;
+  let nextPageOrder = 0;
+  while (frontier.hasPending()) {
+    const batch = frontier.takeBatch(options.concurrency, options.maxPages);
+    if (batch.length === 0) {
+      break;
+    }
+
+    const results = yield* Effect.forEach(
+      batch.map((url) => ({ url, order: nextPageOrder++ })),
+      ({ url, order }) =>
+        Effect.result(processPage(crawl, archive, url, order)).pipe(
+          Effect.map((result) => ({ url, result })),
+        ),
+      { concurrency: options.concurrency },
+    );
+    for (const { url, result } of results) {
+      if (Result.isFailure(result)) {
+        const message = result.failure.message;
+        yield* archive.recordFailure({ url: url.href, message });
+        yield* Console.log(`Failed ${url.href}: ${message}`);
+        continue;
+      }
+
+      hasSuccessfulPage = true;
+      for (const link of result.success) {
+        frontier.enqueue(link);
+      }
+    }
   }
 
-  const htmlResponse = yield* optionalRequestText(url, 'text/html,application/xhtml+xml;q=0.9,text/plain;q=0.5');
-  if (!isSuccess(htmlResponse)) {
-    const statuses = [suffixResponse, negotiatedResponse, htmlResponse]
-      .filter((response) => response !== undefined)
-      .map((response) => response.status)
-      .join(', ');
+  if (!hasSuccessfulPage) {
     return yield* new DownloadError({
-      url: url.href,
-      message: `Unable to download ${url.href}${statuses ? ` (HTTP ${statuses})` : ''}`,
+      url: startUrl.href,
+      message: `No pages could be downloaded from ${startUrl.href}`,
     });
   }
 
-  const servedMarkdown = isMarkdownContentType(htmlResponse.contentType) || !looksLikeHtml(htmlResponse.body);
-  return documentSource(htmlResponse, servedMarkdown ? 'markdown-content-negotiation' : 'html-conversion');
+  return { truncated: frontier.hasPending() };
 });
 
 /**
- * Extracts crawl links from an HTML representation without replacing preferred native Markdown content.
+ * Preserves discovered `llms.txt` indexes and queues the in-scope pages they reference, warning
+ * once about each reference that cannot join the crawl.
  */
-const extractHtmlLinks = (html: string, base: URL): ReadonlyArray<URL> => {
-  const $ = load(html);
-  const links: Array<URL> = [];
-  $('a[href]').each((_, element) => {
-    const url = resolveHttpReference($(element).attr('href') as string, base);
-    if (url) {
-      links.push(url);
+const archiveLlmsIndexes = Effect.fnUntraced(function* (
+  crawl: SiteCrawl,
+  archive: ArchiveRecorder,
+) {
+  const indexes = yield* discoverLlmsIndexes(
+    crawl.startUrl,
+    crawl.scopePath,
+    crawl.options.concurrency,
+  );
+  const warned = new Set<string>();
+  for (const [order, index] of indexes.entries()) {
+    yield* archive.writeIndex({
+      url: index.url.href,
+      order,
+      dedupeKey: `website-index:${index.url.href}`,
+      destination: pageFilePath(crawl.rootDirectory, index.url),
+      content: index.body,
+    });
+
+    crawl.frontier.exclude(index.url);
+    for (const reference of index.links) {
+      const link = new URL(reference);
+      link.hash = '';
+      const skipReason = indexLinkSkipReason(crawl, link);
+      if (skipReason === undefined) {
+        crawl.frontier.enqueue(link);
+      } else if (!warned.has(link.href)) {
+        warned.add(link.href);
+        yield* Console.warn(
+          `Skipped LLM index reference ${link.href} from ${index.url.href}: ${skipReason}`,
+        );
+      }
     }
-  });
-  return links;
+  }
+});
+
+/**
+ * Explains why an `llms.txt` reference cannot join the crawl, or returns `undefined` when it can.
+ */
+const indexLinkSkipReason = (crawl: SiteCrawl, link: URL): string | undefined => {
+  if (link.origin !== crawl.startUrl.origin) {
+    return `outside allowed origin ${crawl.startUrl.origin}`;
+  }
+
+  if (!isInScope(link, crawl.startUrl, crawl.scopePath)) {
+    return `outside allowed path ${crawl.scopePath}`;
+  }
+
+  return undefined;
 };
 
 /**
- * Requests an HTML representation and extracts its complete navigation surface.
+ * Fetches, localizes, and archives one page together with its media.
+ *
+ * Returns every link found on the page, including HTML navigation when the content came from
+ * Markdown, or no links for a single-page download.
  */
-const discoverHtmlLinks = Effect.fnUntraced(function* (url: URL) {
-  const response = yield* optionalRequestText(url, 'text/html,application/xhtml+xml;q=0.9');
-  if (!isSuccess(response) || !looksLikeHtml(response.body)) {
+const processPage = Effect.fnUntraced(function* (
+  crawl: SiteCrawl,
+  archive: ArchiveRecorder,
+  url: URL,
+  order: number,
+) {
+  const { options } = crawl;
+  if (options.verbose) {
+    yield* Console.log(`Fetching ${url.href}`);
+  }
+
+  const { source, sourceUrl } = yield* fetchPageSource(crawl, url);
+  const isHtml = source.strategy === 'html-conversion';
+  const pageFile = pageDestination(crawl.rootDirectory, url);
+  const localized = localizeDocument(
+    {
+      format: isHtml ? 'html' : 'markdown',
+      source: source.body,
+      url: sourceUrl,
+      file: pageFile,
+    },
+    crawl.localizationPolicy,
+  );
+  yield* archivePageMedia(crawl, archive, localized.media);
+
+  const title = localized.title ?? fallbackTitle(url);
+  yield* archive.writePage({
+    url: url.href,
+    title,
+    strategy: source.strategy,
+    order,
+    dedupeKey: `website-page:${url.href}`,
+    destination: pageFile,
+    content: withFrontmatter(localized.markdown, {
+      source: url,
+      title,
+      contentType: source.contentType,
+      strategy: source.strategy,
+    }),
+  });
+  if (!options.verbose) {
+    yield* Console.log(`Downloaded ${url.href}`);
+  }
+
+  if (options.singlePage) {
     return [];
   }
 
-  return extractHtmlLinks(response.body, url);
+  const navigationLinks = isHtml
+    ? extractHtmlLinks(source.body, sourceUrl)
+    : yield* discoverHtmlLinks(sourceUrl);
+  return [...navigationLinks, ...localized.links];
 });
 
 /**
- * Collapses common documentation page aliases for crawl deduplication while preserving the fetched URL.
- */
-const crawlPageKey = (url: URL): string => {
-  const canonical = new URL(url);
-  canonical.hash = '';
-  canonical.pathname =
-    canonical.pathname
-      .replace(/\/index\.(?:html?|md|markdown)$/iu, '/')
-      .replace(/\.(?:html?|md|markdown)$/iu, '')
-      .replace(/\/+$/u, '') || '/';
-
-  return canonical.href;
-};
-
-/**
- * Maps a page to the archive file shared by every alias collapsed by {@link crawlPageKey}.
+ * Fetches a page, following an in-scope HTML meta refresh to the document it points at.
  *
- * Using one canonical destination keeps rewritten links consistent no matter which alias (`/guide`, `/guide/`,
- * `/guide.md`, or `/guide/index.html`) was crawled first and which alias another page links to.
+ * Returns the source together with the URL its relative links must be resolved against.
  */
-const pageDestination = (rootDirectory: string, url: URL): string =>
-  pageFilePath(rootDirectory, new URL(crawlPageKey(url)));
-
-/**
- * Identifies infrastructure endpoints that appear as links but do not represent documentation pages.
- */
-const isIgnoredCrawlUrl = (url: URL): boolean => /\/cdn-cgi\/l\/email-protection\/?$/u.test(url.pathname);
-
-/**
- * Resolves an immediate HTML meta refresh used by static documentation entry pages.
- */
-const htmlRefreshTarget = (body: string, base: URL): URL | undefined => {
-  const $ = load(body);
-  const content = $('meta[http-equiv]')
-    .filter((_, element) => $(element).attr('http-equiv')?.toLowerCase() === 'refresh')
-    .first()
-    .attr('content');
-
-  // The attribute looks like `0; url=/target`, optionally with the URL in quotes.
-  const rawTarget = content?.match(/^\s*\d+(?:\.\d+)?\s*;\s*url\s*=\s*(.+?)\s*$/iu)?.[1];
-  if (!rawTarget) {
-    return undefined;
+const fetchPageSource = Effect.fnUntraced(function* (crawl: SiteCrawl, url: URL) {
+  const source = yield* fetchDocument(url);
+  if (source.strategy !== 'html-conversion') {
+    return { source, sourceUrl: url };
   }
 
-  const target = rawTarget.replace(/^(?:"([\s\S]*)"|'([\s\S]*)')$/u, '$1$2');
-
-  try {
-    const url = new URL(target, base);
-    return url.protocol === 'http:' || url.protocol === 'https:' ? url : undefined;
-  } catch {
-    return undefined;
+  const refreshTarget = htmlRefreshTarget(source.body, url);
+  if (
+    !refreshTarget ||
+    refreshTarget.href === url.href ||
+    !isInScope(refreshTarget, crawl.startUrl, crawl.scopePath)
+  ) {
+    return { source, sourceUrl: url };
   }
+
+  return { source: yield* fetchDocument(refreshTarget), sourceUrl: refreshTarget };
+});
+
+/**
+ * Downloads the media one page references.
+ */
+const archivePageMedia = (
+  crawl: SiteCrawl,
+  archive: ArchiveRecorder,
+  media: ReadonlyArray<URL>,
+) => {
+  // Orders are reserved before dispatch so each page claims a contiguous, deterministic block.
+  const dispatches = media.map((mediaUrl) => ({ mediaUrl, mediaOrder: crawl.nextMediaOrder() }));
+  return Effect.forEach(
+    dispatches,
+    ({ mediaUrl, mediaOrder }) =>
+      archive.downloadMedia({
+        url: mediaUrl.href,
+        order: mediaOrder,
+        dedupeKey: `website-media:${mediaUrl.href}`,
+        destination: mediaFilePath(crawl.rootDirectory, mediaUrl),
+        headers: { accept: MEDIA_ACCEPT, 'user-agent': packageUserAgent },
+      }),
+    { concurrency: crawl.options.concurrency },
+  );
 };
 
 /**
@@ -311,7 +381,7 @@ const withFrontmatter = (
     readonly title: string;
     readonly contentType: string;
     readonly strategy: DocumentStrategy;
-  }
+  },
 ): string => {
   const fields = [
     '---',
@@ -323,7 +393,6 @@ const withFrontmatter = (
     '---',
     '',
   ];
-
   return `${fields.join('\n')}${markdown.trimStart()}`;
 };
 
@@ -331,283 +400,10 @@ const withFrontmatter = (
  * Derives a readable title from the final URL segment when source content provides none.
  */
 const fallbackTitle = (url: URL): string => {
-  const lastSegment = url.pathname.split('/').filter(Boolean).at(-1);
+  const lastSegment = url.pathname.split('/').findLast(Boolean);
   const value = lastSegment ? safeDecode(lastSegment) : url.hostname;
-
   return (
-    value
-      .replace(/\.(?:html?|md|markdown)$/i, '')
-      .replace(/[-_]+/g, ' ')
-      .trim() || url.href
+    value.replace(PAGE_EXTENSION_PATTERN, '').replaceAll(WORD_SEPARATOR_PATTERN, ' ').trim() ||
+    url.href
   );
 };
-
-/**
- * Breadth-first crawl queue that admits each page once, whichever alias it is reached through.
- */
-const makeCrawlFrontier = (startUrl: URL, scopePath: string) => {
-  const pending: Array<URL> = [startUrl];
-  const seen = new Set([crawlPageKey(startUrl)]);
-  let dispatched = 0;
-
-  return {
-    /**
-     * Whether discovered pages are still waiting to be crawled.
-     */
-    hasPending: (): boolean => pending.length > 0,
-
-    /**
-     * Marks a URL as handled without crawling it, such as a preserved `llms.txt` index.
-     */
-    exclude: (url: URL): void => {
-      seen.add(crawlPageKey(url));
-    },
-
-    /**
-     * Queues an in-scope page link unless it is media, an infrastructure endpoint, or an alias already seen.
-     */
-    enqueue: (link: URL): void => {
-      const url = new URL(link);
-      url.hash = '';
-
-      const key = crawlPageKey(url);
-      if (!isInScope(url, startUrl, scopePath) || isMediaUrl(url) || isIgnoredCrawlUrl(url) || seen.has(key)) {
-        return;
-      }
-
-      seen.add(key);
-      pending.push(url);
-    },
-
-    /**
-     * Removes up to `size` pages, never dispatching more than `maxPages` pages over the whole crawl.
-     */
-    takeBatch: (size: number, maxPages: number | undefined): Array<URL> => {
-      const remaining = maxPages === undefined ? size : Math.min(size, maxPages - dispatched);
-      const batch = pending.splice(0, remaining);
-
-      dispatched += batch.length;
-      return batch;
-    },
-  };
-};
-
-/**
- * Archives one documentation subtree, localizes its media, and finalizes safe ownership metadata.
- *
- * Cleanup occurs only after a failure-free, untruncated crawl. The returned Effect requires filesystem and HTTP adapters.
- */
-export const downloadSite = Effect.fn('downloadSite')(function* (options: DownloadOptions) {
-  const startUrl = yield* parseInput(() => normalizeUrl(options.url));
-  const scopePath = scopePathFor(startUrl);
-  const rootDirectory = path.resolve(options.outputDirectory);
-
-  const frontier = makeCrawlFrontier(startUrl, scopePath);
-  const localizationPolicy: LocalizationPolicy = {
-    /**
-     * Maps crawlable in-scope pages to their archive destinations.
-     */
-    pageFile: (url) =>
-      isInScope(url, startUrl, scopePath) && !isMediaUrl(url) ? pageDestination(rootDirectory, url) : undefined,
-    /**
-     * Maps referenced media to the archive's origin-aware media hierarchy.
-     */
-    mediaFile: (url) => mediaFilePath(rootDirectory, url),
-  };
-
-  /**
-   * Explains why an `llms.txt` reference cannot join the crawl, or returns `undefined` when it can.
-   */
-  const indexLinkSkipReason = (link: URL): string | undefined => {
-    if (link.origin !== startUrl.origin) {
-      return `outside allowed origin ${startUrl.origin}`;
-    }
-
-    if (!isInScope(link, startUrl, scopePath)) {
-      return `outside allowed path ${scopePath}`;
-    }
-
-    return undefined;
-  };
-
-  /**
-   * Fetches a page, following an in-scope HTML meta refresh to the document it points at.
-   *
-   * Returns the source together with the URL its relative links must be resolved against.
-   */
-  const fetchPageSource = Effect.fnUntraced(function* (url: URL) {
-    const source = yield* fetchDocument(url);
-    if (source.strategy !== 'html-conversion') {
-      return { source, sourceUrl: url };
-    }
-
-    const refreshTarget = htmlRefreshTarget(source.body, url);
-    if (!refreshTarget || refreshTarget.href === url.href || !isInScope(refreshTarget, startUrl, scopePath)) {
-      return { source, sourceUrl: url };
-    }
-
-    return { source: yield* fetchDocument(refreshTarget), sourceUrl: refreshTarget };
-  });
-
-  return yield* runArchive(
-    {
-      provider: 'website',
-      source: startUrl.href,
-      scopePath,
-      scopePaths: [scopePath],
-      outputDirectory: rootDirectory,
-      concurrency: options.concurrency,
-      maxMediaBytes: options.maxMediaBytes,
-      cleanupEnabled: !options.keepStale,
-      strategyKeys: ['markdown-suffix', 'markdown-content-negotiation', 'html-conversion'],
-      ...(options.verbose
-        ? {
-            /**
-             * Reports recoverable media failures without changing the run result.
-             */
-            onMediaFailure: (failure: { readonly url: string; readonly message: string }) =>
-              Console.log(`Skipped media ${failure.url}: ${failure.message}`),
-          }
-        : {}),
-    },
-    (archive) =>
-      Effect.gen(function* () {
-        let hasSuccessfulPage = false;
-        let nextPageOrder = 0;
-        let nextMediaOrder = 0;
-
-        /**
-         * Preserves discovered `llms.txt` indexes and queues the in-scope pages they reference.
-         */
-        const archiveLlmsIndexes = Effect.fnUntraced(function* () {
-          const indexes = yield* discoverLlmsIndexes(startUrl, scopePath, options.concurrency);
-          const warned = new Set<string>();
-          for (const [order, index] of indexes.entries()) {
-            yield* archive.writeIndex({
-              url: index.url.href,
-              order,
-              dedupeKey: `website-index:${index.url.href}`,
-              destination: pageFilePath(rootDirectory, index.url),
-              content: index.body,
-            });
-
-            frontier.exclude(index.url);
-            for (const reference of index.links) {
-              const link = new URL(reference);
-              link.hash = '';
-              const skipReason = indexLinkSkipReason(link);
-              if (skipReason === undefined) {
-                frontier.enqueue(link);
-              } else if (!warned.has(link.href)) {
-                warned.add(link.href);
-                yield* Console.warn(`Skipped LLM index reference ${link.href} from ${index.url.href}: ${skipReason}`);
-              }
-            }
-          }
-        });
-
-        /**
-         * Fetches, localizes, and archives one page together with its media.
-         *
-         * Returns every link found on the page, including HTML navigation when the content came from Markdown.
-         */
-        const processPage = Effect.fnUntraced(function* (url: URL, order: number) {
-          if (options.verbose) {
-            yield* Console.log(`Fetching ${url.href}`);
-          }
-
-          const { source, sourceUrl } = yield* fetchPageSource(url);
-          const isHtml = source.strategy === 'html-conversion';
-          const pageFile = pageDestination(rootDirectory, url);
-          const localized = localizeDocument(
-            { format: isHtml ? 'html' : 'markdown', source: source.body, url: sourceUrl, file: pageFile },
-            localizationPolicy
-          );
-
-          // Orders are reserved before dispatch so each page claims a contiguous, deterministic block.
-          const mediaDispatches = localized.media.map((mediaUrl) => ({ mediaUrl, order: nextMediaOrder++ }));
-          yield* Effect.forEach(
-            mediaDispatches,
-            ({ mediaUrl, order }) =>
-              archive.downloadMedia({
-                url: mediaUrl.href,
-                order,
-                dedupeKey: `website-media:${mediaUrl.href}`,
-                destination: mediaFilePath(rootDirectory, mediaUrl),
-                headers: { accept: 'image/*,video/*,*/*;q=0.1', 'user-agent': packageUserAgent },
-              }),
-            { concurrency: options.concurrency }
-          );
-
-          const title = localized.title ?? fallbackTitle(url);
-          yield* archive.writePage({
-            url: url.href,
-            title,
-            strategy: source.strategy,
-            order,
-            dedupeKey: `website-page:${url.href}`,
-            destination: pageFile,
-            content: withFrontmatter(localized.markdown, {
-              source: url,
-              title,
-              contentType: source.contentType,
-              strategy: source.strategy,
-            }),
-          });
-          if (!options.verbose) {
-            yield* Console.log(`Downloaded ${url.href}`);
-          }
-
-          if (options.singlePage) {
-            return [];
-          }
-
-          const navigationLinks = isHtml
-            ? extractHtmlLinks(source.body, sourceUrl)
-            : yield* discoverHtmlLinks(sourceUrl);
-          return [...navigationLinks, ...localized.links];
-        });
-
-        if (!options.singlePage) {
-          yield* archiveLlmsIndexes();
-        }
-
-        // Pages are crawled in breadth-first batches; links found in one batch feed the next.
-        while (frontier.hasPending()) {
-          const batch = frontier.takeBatch(options.concurrency, options.maxPages);
-          if (batch.length === 0) {
-            break;
-          }
-
-          const results = yield* Effect.forEach(
-            batch.map((url) => ({ url, order: nextPageOrder++ })),
-            ({ url, order }) => Effect.result(processPage(url, order)).pipe(Effect.map((result) => ({ url, result }))),
-            { concurrency: options.concurrency }
-          );
-
-          for (const { url, result } of results) {
-            if (Result.isFailure(result)) {
-              const message = result.failure.message;
-              yield* archive.recordFailure({ url: url.href, message });
-              yield* Console.log(`Failed ${url.href}: ${message}`);
-              continue;
-            }
-
-            hasSuccessfulPage = true;
-            for (const link of result.success) {
-              frontier.enqueue(link);
-            }
-          }
-        }
-
-        if (!hasSuccessfulPage) {
-          return yield* new DownloadError({
-            url: startUrl.href,
-            message: `No pages could be downloaded from ${startUrl.href}`,
-          });
-        }
-
-        return { truncated: frontier.hasPending() };
-      })
-  );
-});

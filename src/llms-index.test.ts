@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vite-plus/test';
-import { extractLlmsIndexLinks, llmsIndexCandidates, looksLikeLlmsIndex } from './llms-index.js';
+
+import { extractLlmsIndexLinks, llmsIndexCandidates, looksLikeLlmsIndex } from './llms-index.ts';
 
 describe('LLM discovery indexes', () => {
   it('probes root and selected-scope conventions without duplicates', () => {
@@ -23,10 +24,12 @@ describe('LLM discovery indexes', () => {
     const links = extractLlmsIndexLinks(
       '# Example\n\n[Prose](./ignored)\n\n## Docs\n- [Start](./start): Intro\n* [API](<https://example.com/docs/api>)\n+ [Start again](./start)\n- [Email](mailto:docs@example.com)\n- Plain text\n',
       new URL('https://example.com/docs/llms.txt'),
-      'llms.txt'
+      'llms.txt',
     );
-
-    expect(links).toEqual([new URL('https://example.com/docs/start'), new URL('https://example.com/docs/api')]);
+    expect(links).toEqual([
+      new URL('https://example.com/docs/start'),
+      new URL('https://example.com/docs/api'),
+    ]);
   });
 
   it('resolves every absolute and relative llms.txt URL form against the index directory', () => {
@@ -45,9 +48,8 @@ describe('LLM discovery indexes', () => {
 - [Only first link](./first-link) and [not this one](./second-link)
 `,
       new URL('https://example.com/docs/llms.txt'),
-      'llms.txt'
+      'llms.txt',
     );
-
     expect(links).toEqual([
       new URL('https://other.example/reference'),
       new URL('https://example.com/docs/protocol-relative'),
@@ -65,10 +67,12 @@ describe('LLM discovery indexes', () => {
     const links = extractLlmsIndexLinks(
       '# First\nSource: https://example.com/docs/first\n\n[Related](/docs/ignored)\n# Second\nsource: </docs/second>\nSource: https://example.com/docs/first\n',
       new URL('https://example.com/docs/llms-full.txt'),
-      'llms-full.txt'
+      'llms-full.txt',
     );
-
-    expect(links).toEqual([new URL('https://example.com/docs/first'), new URL('https://example.com/docs/second')]);
+    expect(links).toEqual([
+      new URL('https://example.com/docs/first'),
+      new URL('https://example.com/docs/second'),
+    ]);
   });
 
   it('resolves every absolute and relative llms-full.txt source form against the index directory', () => {
@@ -86,9 +90,8 @@ Source: mailto:docs@example.com
 Source: http://[
 `,
       new URL('https://example.com/docs/llms-full.txt'),
-      'llms-full.txt'
+      'llms-full.txt',
     );
-
     expect(links).toEqual([
       new URL('https://other.example/reference'),
       new URL('https://example.com/docs/protocol-relative'),

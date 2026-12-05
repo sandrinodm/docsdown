@@ -1,15 +1,38 @@
 import { NodeServices } from '@effect/platform-node';
-import { Effect } from 'effect';
+import { Effect, Schema } from 'effect';
 import { access, link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vite-plus/test';
-import { describeArchiveFile, finalizeManifest, type ManifestRun } from './manifest.js';
+
+import type { ManifestRun } from './manifest.ts';
+
+import { readJson } from './json.fixture.ts';
+import { describeArchiveFile, finalizeManifest } from './manifest.ts';
+
+/**
+ * A file record in `manifest.json`: its `path`, plus every other field kept as written.
+ */
+const ManifestFileRecord = Schema.StructWithRest(Schema.Struct({ path: Schema.String }), [
+  Schema.Record(Schema.String, Schema.Json),
+]);
+
+/**
+ * The ownership fields of `manifest.json` these tests read.
+ */
+const ManifestOwnership = Schema.Struct({
+  files: Schema.Array(ManifestFileRecord),
+  ownedFiles: Schema.Array(ManifestFileRecord),
+});
 
 const temporaryDirectories: Array<string> = [];
 
 afterEach(async () => {
-  await Promise.all(temporaryDirectories.splice(0).map((directory) => rm(directory, { recursive: true, force: true })));
+  await Promise.all(
+    temporaryDirectories
+      .splice(0)
+      .map((directory) => rm(directory, { recursive: true, force: true })),
+  );
 });
 
 const makeRun = (overrides: Partial<ManifestRun> = {}): ManifestRun => ({
@@ -34,14 +57,16 @@ const finalize = (rootDirectory: string, run: ManifestRun) =>
 
 describe('archive manifests', () => {
   it('describes text and binary files with portable ownership metadata', () => {
-    const text = describeArchiveFile('/archive', '/archive/docs.md', 'page', 'https://example.com/docs', '€');
-    const binary = describeArchiveFile(
-      '/archive',
-      '/archive/media/logo.png',
-      'media',
-      'https://example.com/logo.png',
-      new Uint8Array([1, 2])
-    );
+    const text = describeArchiveFile('/archive', '/archive/docs.md', {
+      kind: 'page',
+      url: 'https://example.com/docs',
+      content: '€',
+    });
+    const binary = describeArchiveFile('/archive', '/archive/media/logo.png', {
+      kind: 'media',
+      url: 'https://example.com/logo.png',
+      content: new Uint8Array([1, 2]),
+    });
 
     expect(text).toMatchObject({ path: 'docs.md', bytes: 3, kind: 'page' });
     expect(binary).toMatchObject({ path: 'media/logo.png', bytes: 2, kind: 'media' });
@@ -50,18 +75,16 @@ describe('archive manifests', () => {
   it('ignores malformed, unsafe, and incomplete previous ownership records', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'docsdown-manifest-test-'));
     temporaryDirectories.push(root);
-    const valid = describeArchiveFile(
-      root,
-      path.join(root, 'missing.md'),
-      'page',
-      'https://example.com/missing',
-      'old'
-    );
+    const valid = describeArchiveFile(root, path.join(root, 'missing.md'), {
+      kind: 'page',
+      url: 'https://example.com/missing',
+      content: 'old',
+    });
     const invalidRecords = [
       null,
       {},
       { ...valid, path: '' },
-      { ...valid, path: 'bad\\path.md' },
+      { ...valid, path: String.raw`bad\path.md` },
       { ...valid, path: '/absolute.md' },
       { ...valid, path: 'a/../normalized.md' },
       { ...valid, path: '.' },
@@ -76,10 +99,12 @@ describe('archive manifests', () => {
       { ...valid, sha256: 'bad' },
       { ...valid, bytes: '3' },
     ];
-    await writeFile(path.join(root, 'manifest.json'), JSON.stringify({ files: [...invalidRecords, valid] }));
+    await writeFile(
+      path.join(root, 'manifest.json'),
+      JSON.stringify({ files: [...invalidRecords, valid] }),
+    );
 
     const result = await finalize(root, makeRun());
-
     expect(result.removed).toEqual(['missing.md']);
     expect(result.status).toBe('success');
   });
@@ -92,7 +117,6 @@ describe('archive manifests', () => {
     await writeFile(path.join(root, 'manifest.json'), JSON.stringify({ unrelated: [] }));
 
     const result = await finalize(root, makeRun());
-
     expect(result.removed).toEqual([]);
     expect(result.status).toBe('success');
   });
@@ -102,17 +126,23 @@ describe('archive manifests', () => {
     temporaryDirectories.push(root);
     const stalePath = path.join(root, 'legacy.md');
     await writeFile(stalePath, 'legacy');
-    const stale = describeArchiveFile(root, stalePath, 'page', 'https://example.com/legacy', 'legacy');
-
+    const stale = describeArchiveFile(root, stalePath, {
+      kind: 'page',
+      url: 'https://example.com/legacy',
+      content: 'legacy',
+    });
     await writeFile(
       path.join(root, 'manifest.json'),
-      JSON.stringify({ ownedFiles: 'invalid', files: [{ ...stale, ignored: true }] })
+      JSON.stringify({ ownedFiles: 'invalid', files: [{ ...stale, ignored: true }] }),
     );
     const legacyResult = await finalize(root, makeRun());
     expect(legacyResult.removed).toEqual(['legacy.md']);
 
     await writeFile(stalePath, 'legacy');
-    await writeFile(path.join(root, 'manifest.json'), JSON.stringify({ ownedFiles: [], files: [stale] }));
+    await writeFile(
+      path.join(root, 'manifest.json'),
+      JSON.stringify({ ownedFiles: [], files: [stale] }),
+    );
     const currentResult = await finalize(root, makeRun());
     expect(currentResult.removed).toEqual([]);
     await expect(access(stalePath)).resolves.toBeUndefined();
@@ -123,19 +153,32 @@ describe('archive manifests', () => {
     temporaryDirectories.push(root);
     const stalePath = path.join(root, 'stale.md');
     await writeFile(stalePath, 'stale');
-    const stale = describeArchiveFile(root, stalePath, 'page', 'https://example.com/stale', 'stale');
+    const stale = describeArchiveFile(root, stalePath, {
+      kind: 'page',
+      url: 'https://example.com/stale',
+      content: 'stale',
+    });
     await writeFile(path.join(root, 'manifest.json'), JSON.stringify({ ownedFiles: [stale] }));
-    const first = describeArchiveFile(root, path.join(root, 'same.md'), 'page', 'https://example.com/first', 'first');
-    const newest = describeArchiveFile(root, path.join(root, 'same.md'), 'page', 'https://example.com/new', 'new');
+    const first = describeArchiveFile(root, path.join(root, 'same.md'), {
+      kind: 'page',
+      url: 'https://example.com/first',
+      content: 'first',
+    });
+    const newest = describeArchiveFile(root, path.join(root, 'same.md'), {
+      kind: 'page',
+      url: 'https://example.com/new',
+      content: 'new',
+    });
     const unsafe = { ...newest, path: '../outside.md' };
-
-    const result = await finalize(root, makeRun({ cleanupEnabled: false, files: [first, unsafe, newest], pages: [] }));
-
+    const result = await finalize(
+      root,
+      makeRun({ cleanupEnabled: false, files: [first, unsafe, newest], pages: [] }),
+    );
     expect(result.removed).toEqual([]);
     await expect(access(stalePath)).resolves.toBeUndefined();
-    const manifest = JSON.parse(await readFile(path.join(root, 'manifest.json'), 'utf8'));
+    const manifest = await readJson(ManifestOwnership, path.join(root, 'manifest.json'));
     expect(manifest.files).toEqual([newest]);
-    expect(manifest.ownedFiles.map((file: { path: string }) => file.path)).toEqual(['same.md', 'stale.md']);
+    expect(manifest.ownedFiles.map((file) => file.path)).toEqual(['same.md', 'stale.md']);
   });
 
   it('records cleanup filesystem failures and retains their ownership', async () => {
@@ -143,14 +186,17 @@ describe('archive manifests', () => {
     temporaryDirectories.push(root);
     const directoryPath = path.join(root, 'not-a-file.md');
     await mkdir(directoryPath);
-    const stale = describeArchiveFile(root, directoryPath, 'page', 'https://example.com/old', 'expected file');
+    const stale = describeArchiveFile(root, directoryPath, {
+      kind: 'page',
+      url: 'https://example.com/old',
+      content: 'expected file',
+    });
     await writeFile(path.join(root, 'manifest.json'), JSON.stringify({ ownedFiles: [stale] }));
 
     const result = await finalize(root, makeRun());
-
     expect(result.status).toBe('partial');
     expect(result.cleanupFailures).toHaveLength(1);
-    const manifest = JSON.parse(await readFile(path.join(root, 'manifest.json'), 'utf8'));
+    const manifest = await readJson(ManifestOwnership, path.join(root, 'manifest.json'));
     expect(manifest.ownedFiles).toEqual([stale]);
   });
 
@@ -164,20 +210,20 @@ describe('archive manifests', () => {
     const outsideFile = path.join(outside, 'stale.md');
     await writeFile(outsideFile, 'stale');
     await symlink(outside, path.join(root, 'escaped'), 'junction');
-    const stale = describeArchiveFile(
-      root,
-      path.join(root, 'escaped', 'stale.md'),
-      'page',
-      'https://example.com/stale',
-      'stale'
-    );
+    const stale = describeArchiveFile(root, path.join(root, 'escaped', 'stale.md'), {
+      kind: 'page',
+      url: 'https://example.com/stale',
+      content: 'stale',
+    });
     await writeFile(path.join(root, 'manifest.json'), JSON.stringify({ ownedFiles: [stale] }));
 
     const result = await finalize(root, makeRun());
-
     expect(result.removed).toEqual([]);
     expect(result.cleanupFailures).toEqual([
-      expect.objectContaining({ path: 'escaped/stale.md', message: expect.stringContaining('output root') }),
+      expect.objectContaining({
+        path: 'escaped/stale.md',
+        message: expect.stringContaining('output root'),
+      }),
     ]);
     await expect(readFile(outsideFile, 'utf8')).resolves.toBe('stale');
   });
@@ -207,13 +253,18 @@ describe('archive manifests', () => {
     await finalize(
       root,
       makeRun({
-        files: [describeArchiveFile(root, pagePath, 'page', 'https://example.com/docs', original)],
-      })
+        files: [
+          describeArchiveFile(root, pagePath, {
+            kind: 'page',
+            url: 'https://example.com/docs',
+            content: original,
+          }),
+        ],
+      }),
     );
     await writeFile(pagePath, '# Edited locally\n');
 
     const result = await finalize(root, makeRun({ pagesDownloaded: 0, pages: [], files: [] }));
-
     expect(result.status).toBe('success');
     expect(result.preserved).toEqual(['docs.md']);
     await expect(access(pagePath)).resolves.toBeUndefined();
@@ -229,8 +280,14 @@ describe('archive manifests', () => {
     await finalize(
       root,
       makeRun({
-        files: [describeArchiveFile(root, pagePath, 'page', 'https://example.com/docs/old', original)],
-      })
+        files: [
+          describeArchiveFile(root, pagePath, {
+            kind: 'page',
+            url: 'https://example.com/docs/old',
+            content: original,
+          }),
+        ],
+      }),
     );
     const result = await finalize(
       root,
@@ -239,13 +296,12 @@ describe('archive manifests', () => {
         pages: [],
         files: [],
         failures: [{ url: 'https://example.com/docs', message: 'HTTP 503' }],
-      })
+      }),
     );
-
     expect(result.status).toBe('partial');
     expect(result.removed).toEqual([]);
     await expect(access(pagePath)).resolves.toBeUndefined();
-    const manifest = JSON.parse(await readFile(path.join(root, 'manifest.json'), 'utf8'));
-    expect(manifest.ownedFiles.map((file: { path: string }) => file.path)).toEqual(['old.md']);
+    const manifest = await readJson(ManifestOwnership, path.join(root, 'manifest.json'));
+    expect(manifest.ownedFiles.map((file) => file.path)).toEqual(['old.md']);
   });
 });

@@ -1,5 +1,5 @@
 name: Feature request
-description: Propose an improvement to the crawler, conversion, or archive format.
+description: Propose a new source, option, conversion rule or change to the archive format.
 title: 'feat: '
 labels: [enhancement]
 body:
@@ -7,16 +7,19 @@ body:
     id: problem
     attributes:
       label: Problem
-      description: What documentation-archiving problem are you trying to solve?
+      description: What documentation do you need to archive or keep up to date, and what gets in the way today?
     validations:
       required: true
   - type: textarea
     id: proposal
     attributes:
-      label: Proposed solution
+      label: Proposal
+      description: The command, flag or archive output you have in mind.
+      render: shell
     validations:
       required: true
   - type: textarea
     id: alternatives
     attributes:
-      label: Alternatives considered
+      label: Alternatives
+      description: Existing options of docsdown or other tools and workarounds you considered.

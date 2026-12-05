@@ -115,7 +115,7 @@ export interface GitHubSnapshotPlan {
   readonly ref: string;
 
   /**
-   * Normalized repository scopes included in the plan.
+   * Normalized repository scopes this snapshot covers.
    */
   readonly scopes: ReadonlyArray<string>;
 
@@ -138,7 +138,7 @@ export interface GitHubSnapshotPlan {
 /**
  * Removes leading and trailing slashes from a repository-relative selection.
  */
-const trimPath = (value: string): string => value.replace(/^\/+|\/+$/g, '');
+const trimPath = (value: string): string => value.replaceAll(/^\/+|\/+$/g, '');
 
 /**
  * Determines whether a path can be safely mirrored below an archive root.
@@ -149,13 +149,19 @@ export const isSafeGitHubPath = (value: string): boolean => {
   }
 
   const normalized = path.posix.normalize(value);
-  return normalized === value && normalized !== '.' && normalized !== '..' && !normalized.startsWith('../');
+  return (
+    normalized === value &&
+    normalized !== '.' &&
+    normalized !== '..' &&
+    !normalized.startsWith('../')
+  );
 };
 
 /**
  * Determines whether a repository path names supported Markdown content.
  */
-export const isGitHubMarkdownPath = (value: string): boolean => /\.(?:md|mdx|markdown)$/i.test(value);
+export const isGitHubMarkdownPath = (value: string): boolean =>
+  /\.(?:md|mdx|markdown)$/i.test(value);
 
 /**
  * Parses supported GitHub browser and raw-content URLs into one repository model.
@@ -165,7 +171,8 @@ export const isGitHubMarkdownPath = (value: string): boolean => /\.(?:md|mdx|mar
  * - `github.com/{owner}/{repository}`: the whole repository at its default branch.
  * - `github.com/{owner}/{repository}/tree/{ref}/{path}`: one folder.
  * - `github.com/{owner}/{repository}/blob/{ref}/{path}`: one file.
- * - `raw.githubusercontent.com/{owner}/{repository}/{ref}/{path}`: one file, or a folder when not Markdown.
+ * - `raw.githubusercontent.com/{owner}/{repository}/{ref}/{path}`: one file, or a folder when not
+ *   Markdown.
  */
 export const parseGitHubUrl = (value: string | URL): GitHubTarget => {
   const url = new URL(value);
@@ -202,7 +209,13 @@ export const parseGitHubUrl = (value: string | URL): GitHubTarget => {
     }
 
     const repositoryPath = trimPath(segments.slice(3).join('/'));
-    return { owner, repository, ref, repositoryPath, exactFile: isGitHubMarkdownPath(repositoryPath) };
+    return {
+      owner,
+      repository,
+      ref,
+      repositoryPath,
+      exactFile: isGitHubMarkdownPath(repositoryPath),
+    };
   }
 
   throw new Error(`Unsupported GitHub URL: ${url.href}`);
@@ -211,7 +224,10 @@ export const parseGitHubUrl = (value: string | URL): GitHubTarget => {
 /**
  * Resolves optional user-selected paths against the directory scope encoded by a GitHub URL.
  */
-export const resolveGitHubScopes = (target: GitHubTarget, selections: ReadonlyArray<string>): ReadonlyArray<string> => {
+export const resolveGitHubScopes = (
+  target: GitHubTarget,
+  selections: ReadonlyArray<string>,
+): ReadonlyArray<string> => {
   if (selections.length === 0) {
     return target.repositoryPath ? [target.repositoryPath] : [];
   }
@@ -228,7 +244,6 @@ export const resolveGitHubScopes = (target: GitHubTarget, selections: ReadonlyAr
 
     return target.repositoryPath ? `${target.repositoryPath}/${relativePath}` : relativePath;
   });
-
   return [...new Set(scopes)];
 };
 
@@ -249,7 +264,9 @@ export const planGitHubSnapshot = (request: GitHubSnapshotRequest): GitHubSnapsh
   const scopes = resolveGitHubScopes(target, request.includes ?? []);
 
   // Only files with paths that stay inside the archive are ever considered.
-  const safeBlobs = request.tree.entries.filter((entry) => entry.type === 'blob' && isSafeGitHubPath(entry.path));
+  const safeBlobs = request.tree.entries.filter(
+    (entry) => entry.type === 'blob' && isSafeGitHubPath(entry.path),
+  );
   const blobByPath = new Map(safeBlobs.map((entry) => [entry.path, entry]));
 
   /**
@@ -258,18 +275,19 @@ export const planGitHubSnapshot = (request: GitHubSnapshotRequest): GitHubSnapsh
   const inScope = (entryPath: string): boolean =>
     target.exactFile
       ? entryPath === target.repositoryPath
-      : scopes.length === 0 || scopes.some((scope) => entryPath === scope || entryPath.startsWith(`${scope}/`));
+      : scopes.length === 0 ||
+        scopes.some((scope) => entryPath === scope || entryPath.startsWith(`${scope}/`));
 
   const discovered = safeBlobs
     .filter((entry) => isGitHubMarkdownPath(entry.path) && inScope(entry.path))
-    .sort((left, right) => left.path.localeCompare(right.path));
+    .toSorted((left, right) => left.path.localeCompare(right.path));
   const markdown = discovered.slice(0, request.singlePage ? 1 : request.maxPages);
 
   /**
    * Looks up a safe blob's declared size without exposing the mutable planning index.
    */
-  const blobSize = (repositoryPath: string): number | undefined => blobByPath.get(repositoryPath)?.size;
-
+  const blobSize = (repositoryPath: string): number | undefined =>
+    blobByPath.get(repositoryPath)?.size;
   return {
     target,
     ref,

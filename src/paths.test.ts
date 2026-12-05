@@ -1,5 +1,6 @@
 import * as path from 'node:path';
 import { describe, expect, it } from 'vite-plus/test';
+
 import {
   isInScope,
   isMediaUrl,
@@ -10,25 +11,29 @@ import {
   pageFilePath,
   sanitizeSegment,
   scopePathFor,
-} from './paths.js';
+} from './paths.ts';
 
 describe('archive paths', () => {
   const root = path.resolve('/tmp/archive/example.com');
 
   it('mirrors page paths without allowing URLs to choose filesystem segments', () => {
     expect(pageFilePath(root, new URL('https://example.com/docs/getting-started'))).toBe(
-      path.join(root, 'content', 'docs', 'getting-started.md')
+      path.join(root, 'content', 'docs', 'getting-started.md'),
     );
     expect(pageFilePath(root, new URL('https://example.com/docs/guides/'))).toBe(
-      path.join(root, 'content', 'docs', 'guides', 'index.md')
+      path.join(root, 'content', 'docs', 'guides', 'index.md'),
     );
-    expect(pageFilePath(root, new URL('https://example.com/'))).toBe(path.join(root, 'content', 'index.md'));
+    expect(pageFilePath(root, new URL('https://example.com/'))).toBe(
+      path.join(root, 'content', 'index.md'),
+    );
     expect(pageFilePath(root, new URL('https://example.com/reference.html?locale=en'))).toMatch(
-      /reference-[a-f0-9]{10}\.md$/
+      /reference-[a-f0-9]{10}\.md$/,
     );
-    expect(pageFilePath(root, new URL('https://example.com/llms.txt'))).toBe(path.join(root, 'content', 'llms.txt'));
+    expect(pageFilePath(root, new URL('https://example.com/llms.txt'))).toBe(
+      path.join(root, 'content', 'llms.txt'),
+    );
     expect(pageFilePath(root, new URL('https://example.com/docs/llms-full.txt'))).toBe(
-      path.join(root, 'content', 'docs', 'llms-full.txt')
+      path.join(root, 'content', 'docs', 'llms-full.txt'),
     );
   });
 
@@ -46,7 +51,9 @@ describe('archive paths', () => {
     const from = path.join(root, 'content', 'docs', 'intro.md');
     const to = path.join(root, 'media', 'example.com', 'logo.svg');
     expect(markdownRelativePath(from, to)).toBe('../../media/example.com/logo.svg');
-    expect(markdownRelativePath(from, path.join(root, 'content', 'docs', 'next.md'))).toBe('./next.md');
+    expect(markdownRelativePath(from, path.join(root, 'content', 'docs', 'next.md'))).toBe(
+      './next.md',
+    );
   });
 
   it('sanitizes malformed and non-portable URL segments', () => {
@@ -64,9 +71,11 @@ describe('archive paths', () => {
       'https://example.com/docs/%2f..%2foutside',
       'https://example.com/docs/%ef%bc%8e%ef%bc%8e/outside',
     ];
-
     for (const attack of attacks) {
-      for (const destination of [pageFilePath(root, new URL(attack)), mediaFilePath(root, new URL(`${attack}.png`))]) {
+      for (const destination of [
+        pageFilePath(root, new URL(attack)),
+        mediaFilePath(root, new URL(`${attack}.png`)),
+      ]) {
         const relative = path.relative(root, destination);
         expect(relative).not.toBe('..');
         expect(relative.startsWith(`..${path.sep}`)).toBe(false);
@@ -90,15 +99,21 @@ describe('crawl scope', () => {
     expect(isInScope(new URL('https://example.com/docs'), start, scope)).toBe(true);
     expect(isInScope(new URL('https://example.com/docs-v2'), start, scope)).toBe(false);
     expect(isInScope(new URL('https://other.example.com/docs'), start, scope)).toBe(false);
-    expect(isInScope(new URL('ftp://example.com/docs'), new URL('ftp://example.com/docs'), '/')).toBe(false);
-    expect(isInScope(new URL('https://example.com/anything'), new URL('https://example.com/'), '/')).toBe(true);
+    expect(
+      isInScope(new URL('ftp://example.com/docs'), new URL('ftp://example.com/docs'), '/'),
+    ).toBe(false);
+    expect(
+      isInScope(new URL('https://example.com/anything'), new URL('https://example.com/'), '/'),
+    ).toBe(true);
   });
 
   it('probes a normalized .md suffix', () => {
     expect(markdownSuffixUrl(new URL('https://example.com/docs/start/?x=1')).href).toBe(
-      'https://example.com/docs/start.md'
+      'https://example.com/docs/start.md',
     );
-    expect(markdownSuffixUrl(new URL('https://example.com/')).href).toBe('https://example.com/index.md');
+    expect(markdownSuffixUrl(new URL('https://example.com/')).href).toBe(
+      'https://example.com/index.md',
+    );
   });
 
   it('derives scope from roots, directories, page files, and extensionless paths', () => {
