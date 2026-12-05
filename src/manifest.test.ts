@@ -339,6 +339,13 @@ describe('archive manifests', () => {
             bytes: 0,
           },
           {
+            path: 'content/C:guide.md',
+            kind: 'page',
+            url: 'https://example.com/nested-drive',
+            sha256: emptyDigest,
+            bytes: 0,
+          },
+          {
             path: ARCHIVE_LOCK_FILENAME.toUpperCase(),
             kind: 'page',
             url: 'https://example.com/lock-upper',

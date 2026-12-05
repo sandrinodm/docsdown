@@ -224,10 +224,11 @@ const portableRelativePath = (rootDirectory: string, filePath: string): string =
   path.relative(rootDirectory, filePath).split(path.sep).join('/');
 
 /**
- * Windows drive-letter prefix (such as `C:` or `c:`) rejected from portable archive paths so
- * drive-relative spellings like `C:.docsdown.lock` cannot alias root bookkeeping files on Windows.
+ * Windows drive-letter prefix (such as `C:` or `c:`) rejected on any archive path segment so
+ * drive-relative spellings like `C:.docsdown.lock` or `content/C:guide.md` cannot alias another
+ * file on Windows.
  */
-const WINDOWS_DRIVE_PREFIX_PATTERN = /^[a-z]:/i;
+const WINDOWS_DRIVE_SEGMENT_PATTERN = /^[a-z]:/i;
 
 /**
  * Rejects absolute, traversing, drive-relative, reserved, or non-canonical manifest paths before
@@ -237,9 +238,9 @@ const isSafeArchivePath = (value: string): boolean => {
   if (
     !value ||
     value.includes('\\') ||
-    WINDOWS_DRIVE_PREFIX_PATTERN.test(value) ||
     path.posix.isAbsolute(value) ||
-    value.endsWith('/')
+    value.endsWith('/') ||
+    value.split('/').some((segment) => WINDOWS_DRIVE_SEGMENT_PATTERN.test(segment))
   ) {
     return false;
   }
@@ -416,7 +417,7 @@ export const describeArchiveFile = (
  */
 const cleanStaleFile = (outputBoundary: OutputBoundary, rootDirectory: string, file: ArchiveFile) =>
   Effect.gen(function* () {
-    const destination = path.resolve(rootDirectory, ...file.path.split('/'));
+    const destination = path.join(path.resolve(rootDirectory), ...file.path.split('/'));
     if (!(yield* outputBoundary.exists(destination))) {
       return { state: 'removed', file } as const;
     }
