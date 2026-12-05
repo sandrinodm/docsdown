@@ -7,6 +7,7 @@ import * as path from 'node:path';
 import type { ArchiveConfig } from './config.ts';
 import type { OutputBoundary } from './output-boundary.ts';
 
+import { acquireArchiveLock } from './archive-lock.ts';
 import { deriveArchiveName, validateArchiveName } from './archive-name.ts';
 import {
   archiveConfigFilename,
@@ -32,11 +33,6 @@ export const GLOBAL_DOCS_DIRECTORY = '.docsdown';
  * Repeated path separators stripped after `~/` or `~\` so tilde expansion never resets to `/`.
  */
 const LEADING_SEPARATORS_PATTERN = /^[/\\]+/;
-
-/**
- * Suffix appended to per-archive lock files inside a collection root during active downloads.
- */
-const LOCK_FILE_SUFFIX = '.docsdown.lock';
 
 /**
  * Storage scope selected for a download, update, or listing operation.
@@ -344,7 +340,35 @@ const readVerifiedConfig = (
   );
 
 /**
+ * Verifies that a legacy `.docsdown.json` entry is absent or a regular file inside the boundary so
+ * post-download migration cleanup cannot fail on a redirected symlink or directory.
+ */
+const verifyLegacyEntry = (
+  fileSystem: FileSystem.FileSystem,
+  collectionBoundary: OutputBoundary,
+  legacyPath: string,
+): Effect.Effect<void, InvalidOptionsError> =>
+  Effect.gen(function* () {
+    const verified = yield* collectionBoundary.resolveFile(legacyPath);
+    const info = yield* lstatIfPresent(fileSystem, verified);
+    if (info !== undefined && info.type !== 'File') {
+      return yield* invalidOptions(`Archive configuration ${legacyPath} must be a regular file`);
+    }
+
+    return yield* Effect.void;
+  }).pipe(
+    Effect.mapError((error) =>
+      invalidOptions(
+        `Existing archive at ${path.dirname(legacyPath)} cannot be reused (${error.message}); pass --name or --output to use a different directory`,
+      ),
+    ),
+  );
+
+/**
  * Reads an existing primary or legacy configuration inside a verified collection archive directory.
+ *
+ * When a primary `docsdown.json` exists, the legacy `.docsdown.json` path is still validated
+ * upfront so finalization cleanup cannot fail after content writes have already occurred.
  */
 const readExistingArchive = (
   fileSystem: FileSystem.FileSystem,
@@ -352,20 +376,18 @@ const readExistingArchive = (
   archiveDirectory: string,
 ): Effect.Effect<ArchiveConfig | undefined, InvalidOptionsError> =>
   Effect.gen(function* () {
+    const legacyPath = path.join(archiveDirectory, legacyArchiveConfigFilename);
     const primary = yield* readVerifiedConfig(
       fileSystem,
       collectionBoundary,
       path.join(archiveDirectory, archiveConfigFilename),
     );
     if (primary !== undefined) {
+      yield* verifyLegacyEntry(fileSystem, collectionBoundary, legacyPath);
       return primary;
     }
 
-    return yield* readVerifiedConfig(
-      fileSystem,
-      collectionBoundary,
-      path.join(archiveDirectory, legacyArchiveConfigFilename),
-    );
+    return yield* readVerifiedConfig(fileSystem, collectionBoundary, legacyPath);
   });
 
 /**
@@ -395,38 +417,6 @@ const ensureNoSourceCollision = (
 
     return yield* Effect.void;
   });
-
-/**
- * Atomically reserves a collection archive slot across processes with an exclusive lock file,
- * releasing it automatically when the enclosing scope exits.
- */
-const acquireArchiveLock = (
-  fileSystem: FileSystem.FileSystem,
-  collectionBoundary: OutputBoundary,
-  archiveName: string,
-  archiveDirectory: string,
-): Effect.Effect<void, InvalidOptionsError, Scope.Scope> => {
-  const lockPath = path.join(
-    collectionBoundary.rootDirectory,
-    `.${archiveName}${LOCK_FILE_SUFFIX}`,
-  );
-  return Effect.acquireRelease(
-    Effect.gen(function* () {
-      const verifiedLock = yield* collectionBoundary.resolveFile(lockPath);
-      yield* Effect.scoped(
-        fileSystem.open(verifiedLock, { flag: 'wx', noFollow: true }).pipe(Effect.asVoid),
-      );
-      return verifiedLock;
-    }).pipe(
-      Effect.mapError((error) =>
-        invalidOptions(
-          `Archive directory ${archiveDirectory} is currently locked by another download (${lockPath}: ${error.message}); wait for it to finish or remove the lock file if it crashed`,
-        ),
-      ),
-    ),
-    (verifiedLock) => collectionBoundary.removeFile(verifiedLock).pipe(Effect.ignore),
-  ).pipe(Effect.asVoid);
-};
 
 /**
  * Resolves and reserves the exact archive destination for `docsdown <url>`.
@@ -467,7 +457,7 @@ export const acquireDownloadDestination = (
     );
     const outputDirectory = path.join(collectionRoot, archiveName);
     const fileSystem = yield* FileSystem.FileSystem;
-    yield* acquireArchiveLock(fileSystem, collectionBoundary, archiveName, outputDirectory);
+    yield* acquireArchiveLock(collectionRoot, outputDirectory);
     yield* ensureNoSourceCollision(fileSystem, collectionBoundary, outputDirectory, request.url);
     return { scope: selection.scope, outputDirectory };
   });

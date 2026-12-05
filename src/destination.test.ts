@@ -5,6 +5,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vite-plus/test';
 
+import { acquireArchiveLock, ARCHIVE_LOCKS_DIRECTORY } from './archive-lock.ts';
 import { deriveArchiveName, validateArchiveName } from './archive-name.ts';
 import {
   archiveConfigFilename,
@@ -154,6 +155,10 @@ describe('archive name derivation and validation', () => {
       'CON',
       'con.txt',
       'LPT1',
+      'COM\u00b9',
+      'LPT\u00b2.txt',
+      'com\u00b3',
+      ARCHIVE_LOCKS_DIRECTORY,
       'bad\u0001name',
       'a'.repeat(81),
     ];
@@ -506,6 +511,44 @@ describe('download, update, and list destination resolution', () => {
     );
     expect(dirConfigResult.message).toContain('regular file');
 
+    // Valid primary config still rejects a non-file legacy .docsdown.json before writes begin.
+    const primaryBadLegacy = path.join(localRoot, 'primary-bad-legacy');
+    await mkdir(primaryBadLegacy, { recursive: true });
+    await run(
+      writeArchiveConfig(
+        primaryBadLegacy,
+        makeArchiveConfig(
+          {
+            url: 'https://orpc.unnoq.com/docs',
+            outputDirectory: primaryBadLegacy,
+            concurrency: 2,
+            maxMediaBytes: 1024,
+            singlePage: false,
+            keepStale: false,
+            verbose: false,
+            provider: 'website',
+          },
+          'website',
+        ),
+      ),
+    );
+    await mkdir(path.join(primaryBadLegacy, legacyArchiveConfigFilename));
+    const badLegacyResult = await runFailure(
+      Effect.scoped(
+        acquireDownloadDestination(
+          {
+            url: 'https://orpc.unnoq.com/docs',
+            provider: 'auto',
+            local: true,
+            global: false,
+            name: 'primary-bad-legacy',
+          },
+          env,
+        ),
+      ),
+    );
+    expect(badLegacyResult.message).toContain('regular file');
+
     // Unusable collection root (regular file at `.docs`) maps boundary error cleanly.
     const badCwd = await makeTempDir('docsdown-bad-root-');
     await writeFile(path.join(badCwd, LOCAL_DOCS_DIRECTORY), 'not-a-directory');
@@ -593,6 +636,39 @@ describe('download, update, and list destination resolution', () => {
     expect(outcome.afterRelease.outputDirectory).toBe(
       path.join(cwd, LOCAL_DOCS_DIRECTORY, 'locked-docs'),
     );
+
+    // An archive named `.foo.docsdown.lock` never occupies the lock path of `foo`.
+    const dotLockArchive = path.join(cwd, LOCAL_DOCS_DIRECTORY, '.foo.docsdown.lock');
+    await mkdir(dotLockArchive, { recursive: true });
+    await expect(
+      run(
+        Effect.scoped(
+          acquireDownloadDestination(
+            {
+              url: 'https://orpc.unnoq.com/docs',
+              provider: 'auto',
+              local: true,
+              global: false,
+              name: 'foo',
+            },
+            env,
+          ),
+        ),
+      ),
+    ).resolves.toEqual({
+      scope: 'local',
+      outputDirectory: path.join(cwd, LOCAL_DOCS_DIRECTORY, 'foo'),
+    });
+
+    // Non-contention lock errors (such as a file blocking `.docsdown-locks`) report distinctly.
+    const brokenLocksCwd = await makeTempDir('docsdown-lock-broken-');
+    const brokenLocalRoot = path.join(brokenLocksCwd, LOCAL_DOCS_DIRECTORY);
+    await mkdir(brokenLocalRoot, { recursive: true });
+    await writeFile(path.join(brokenLocalRoot, ARCHIVE_LOCKS_DIRECTORY), 'not-a-dir');
+    const brokenLockError = await runFailure(
+      Effect.scoped(acquireArchiveLock(brokenLocalRoot, path.join(brokenLocalRoot, 'demo'))),
+    );
+    expect(brokenLockError.message).toContain('Unable to acquire lock');
   });
 
   it('resolves list targets across local, global, both, and custom scopes', async () => {

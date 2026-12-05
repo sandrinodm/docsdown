@@ -17,15 +17,16 @@ docsdown list --json
 
 Each entry reports `name`, `scope` (`local`, `global`, or `custom`), `path`, `contentPath`, `source`, `provider`, `lastSyncedAt`, `status`, `pagesDownloaded`, `truncated`, and `failures`. Pass `--output <directory>` if the project stores archives in a custom folder (for example `docs/libraries`).
 
-When `docsdown` is not on `PATH` or archives live in a custom location, fall back to the project's documented directory or discover `docsdown.json` and legacy `.docsdown.json` files directly across both the project tree (including hidden directories such as `.docs`) and `~/.docsdown`, excluding generated `content/` and `media/` trees:
+When `docsdown` is not on `PATH` or archives live in a custom location, fall back to the project's documented directory or discover `docsdown.json` and legacy `.docsdown.json` files directly across the project tree (including hidden directories such as `.docs`) and `~/.docsdown` when it exists:
 
 ```sh
 rg --files --hidden --no-ignore \
   -g 'docsdown.json' -g '.docsdown.json' \
-  -g '!**/content/**' -g '!**/media/**' \
   -g '!**/node_modules/**' -g '!**/.git/**' \
-  . ~/.docsdown
+  . $([ -d ~/.docsdown ] && printf '%s' ~/.docsdown)
 ```
+
+Ignore any match inside an already-identified archive's generated `content/` or `media/` directory (keep top-level archives even if an archive itself is named `content` or `media`, such as `.docs/content/docsdown.json`).
 
 The directory containing a top-level `docsdown.json` (or legacy `.docsdown.json`, outside any archive's `content/` or `media/` directory) is an archive root. Its configuration identifies the original source and download scope; `manifest.json` indexes downloaded pages, file paths, timestamps, and failures. Website archives and GitHub archives have different layouts, so use the manifest to locate pages when filenames are unclear.
 

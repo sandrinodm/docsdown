@@ -339,12 +339,52 @@ describe('CLI migration compatibility', () => {
         const winner = await firstRun;
         expect(winner.stdout).toContain('Saved 1 page(s)');
 
+        // Concurrent `docsdown update --global` also honors the exact same archive lock.
+        const secondAlphaStarted = Promise.withResolvers<void>();
+        const releaseSecondAlpha = Promise.withResolvers<void>();
+        server.removeAllListeners('request');
+        server.on('request', (request, response) => {
+          if (request.url === '/alpha.md') {
+            secondAlphaStarted.resolve();
+            void releaseSecondAlpha.promise.then(() => {
+              response.writeHead(200, { 'content-type': 'text/markdown' });
+              return response.end('# Alpha refreshed\n');
+            });
+            return;
+          }
+
+          response.writeHead(404).end('missing');
+        });
+
+        try {
+          const directRefresh = runCliIsolated(
+            workspace,
+            home,
+            `http://127.0.0.1:${address.port}/alpha`,
+            '--global',
+            '--name',
+            'shared-race',
+            '--single-page',
+          );
+          await secondAlphaStarted.promise;
+
+          await expect(runCliIsolated(workspace, home, 'update', '--global')).rejects.toMatchObject(
+            { code: 1 },
+          );
+
+          releaseSecondAlpha.resolve();
+          const refreshed = await directRefresh;
+          expect(refreshed.stdout).toContain('Saved 1 page(s)');
+        } finally {
+          releaseSecondAlpha.resolve();
+        }
+
         const archiveDir = path.join(home, '.docsdown', 'shared-race');
         const config = await readJson(JsonObject, path.join(archiveDir, 'docsdown.json'));
         expect(config.source).toBe(`http://127.0.0.1:${address.port}/alpha`);
         await expect(
           readFile(path.join(archiveDir, 'content', 'alpha.md'), 'utf8'),
-        ).resolves.toContain('# Alpha');
+        ).resolves.toContain('# Alpha refreshed');
         await expect(
           readFile(path.join(archiveDir, 'content', 'beta.md'), 'utf8'),
         ).rejects.toMatchObject({ code: 'ENOENT' });

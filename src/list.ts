@@ -1,6 +1,6 @@
-import type { FileSystem, PlatformError } from 'effect';
+import type { PlatformError } from 'effect';
 
-import { Effect, Option, Schema } from 'effect';
+import { Effect, FileSystem, Option, Schema } from 'effect';
 import * as path from 'node:path';
 
 import type { ArchiveConfig } from './config.ts';
@@ -269,18 +269,37 @@ type ManifestInspection =
 const decodeManifestSummary = Schema.decodeUnknownOption(ManifestSummarySchema);
 
 /**
- * Inspects `manifest.json` inside an archive's verified filesystem boundary, distinguishing absent
- * manifests from corrupt, unreadable, or redirected ones.
+ * Inspects a path without following symlinks, returning `undefined` only when the entry is absent.
+ */
+const lstatIfPresent = (fileSystem: FileSystem.FileSystem, targetPath: string) =>
+  fileSystem.lstat(targetPath).pipe(
+    Effect.map((info): FileSystem.File.Info | undefined => info),
+    Effect.catchIf(
+      (error) => error.reason._tag === 'NotFound',
+      () => Effect.undefined,
+    ),
+  );
+
+/**
+ * Inspects `manifest.json` inside an archive's verified filesystem boundary using `lstat`,
+ * distinguishing absent manifests from corrupt, non-regular (such as FIFOs or symlinks), or
+ * unreadable ones.
  */
 const inspectManifestSummary = (
   archiveDirectory: string,
   manifestPath: string,
 ): Effect.Effect<ManifestInspection, never, FileSystem.FileSystem> =>
   Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
     const boundary = yield* makeOutputBoundary(archiveDirectory);
-    const exists = yield* boundary.exists(manifestPath);
-    if (!exists) {
+    const verified = yield* boundary.resolveFile(manifestPath);
+    const info = yield* lstatIfPresent(fileSystem, verified);
+    if (info === undefined) {
       return { state: 'missing' as const };
+    }
+
+    if (info.type !== 'File') {
+      return { state: 'invalid' as const };
     }
 
     const source = yield* boundary.readFileString(manifestPath);

@@ -5,6 +5,7 @@ import * as path from 'node:path';
 
 import type { ProviderKind, DocumentationDownloadOptions } from './providers.ts';
 
+import { ARCHIVE_LOCKS_DIRECTORY } from './archive-lock.ts';
 import { InvalidOptionsError } from './errors.ts';
 import { encodeIndentedJsonFile, IndentedJsonText } from './json-text.ts';
 import { omitUndefined } from './omit-undefined.ts';
@@ -297,7 +298,10 @@ export const discoverArchiveConfigs = Effect.fn('discoverArchiveConfigs')(functi
       const hasCurrentConfig = entries.includes(archiveConfigFilename);
 
       for (const entry of entries.toSorted((left, right) => left.localeCompare(right))) {
-        if (isArchiveRoot && generatedDirectories.has(entry)) {
+        if (
+          entry === ARCHIVE_LOCKS_DIRECTORY ||
+          (isArchiveRoot && generatedDirectories.has(entry))
+        ) {
           continue;
         }
 
@@ -309,7 +313,7 @@ export const discoverArchiveConfigs = Effect.fn('discoverArchiveConfigs')(functi
           continue;
         }
 
-        const info = yield* fileSystem.stat(safePath.value);
+        const info = yield* fileSystem.lstat(safePath.value);
         if (info.type === 'Directory') {
           yield* discover(safePath.value);
         } else if (

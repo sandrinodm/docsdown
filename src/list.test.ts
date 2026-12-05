@@ -76,6 +76,8 @@ describe('archive listing and formatting', () => {
     const localBroken = path.join(localRoot, 'broken');
     const globalArchive = path.join(globalRoot, 'p-map');
     const globalRedirected = path.join(globalRoot, 'redirected');
+    const globalDanglingManifest = path.join(globalRoot, 'dangling-manifest');
+    const globalDirManifest = path.join(globalRoot, 'dir-manifest');
     const customArchive = path.join(customRoot, 'legacy-manifest');
     const customCleanupOnly = path.join(customRoot, 'cleanup-partial');
     await Promise.all(
@@ -87,6 +89,8 @@ describe('archive listing and formatting', () => {
         localBroken,
         globalArchive,
         globalRedirected,
+        globalDanglingManifest,
+        globalDirManifest,
         customArchive,
         customCleanupOnly,
       ].map((dir) => mkdir(dir, { recursive: true })),
@@ -127,6 +131,15 @@ describe('archive listing and formatting', () => {
       path.join(outside, 'manifest.json'),
       path.join(globalRedirected, 'manifest.json'),
     );
+
+    // Dangling manifest symlink and non-file manifest directory must not abort listing healthy siblings.
+    await writeConfig(globalDanglingManifest, 'https://dangling.example/docs', 'website');
+    await symlink(
+      path.join(outside, 'missing-manifest.json'),
+      path.join(globalDanglingManifest, 'manifest.json'),
+    );
+    await writeConfig(globalDirManifest, 'https://dir-manifest.example/docs', 'website');
+    await mkdir(path.join(globalDirManifest, 'manifest.json'));
 
     // Custom archive with legacy manifest (no indexesDownloaded), partial, truncated, with failures.
     await writeConfig(customArchive, 'https://legacy.example/docs', 'website');
@@ -177,6 +190,8 @@ describe('archive listing and formatting', () => {
       'local:beta:.docs',
       'local:shared:group-a',
       'local:shared:group-b',
+      'global:dangling-manifest:.docsdown',
+      'global:dir-manifest:.docsdown',
       'global:p-map:.docsdown',
       'global:redirected:.docsdown',
       'custom:cleanup-partial:custom',
@@ -213,6 +228,20 @@ describe('archive listing and formatting', () => {
     });
 
     expect(summary.archives[4]).toMatchObject({
+      name: 'dangling-manifest',
+      scope: 'global',
+      status: 'invalid-manifest',
+      lastSyncedAt: null,
+    });
+
+    expect(summary.archives[5]).toMatchObject({
+      name: 'dir-manifest',
+      scope: 'global',
+      status: 'invalid-manifest',
+      lastSyncedAt: null,
+    });
+
+    expect(summary.archives[6]).toMatchObject({
       name: 'p-map',
       scope: 'global',
       provider: 'github',
@@ -220,14 +249,14 @@ describe('archive listing and formatting', () => {
       lastSyncedAt: null,
     });
 
-    expect(summary.archives[5]).toMatchObject({
+    expect(summary.archives[7]).toMatchObject({
       name: 'redirected',
       scope: 'global',
       status: 'invalid-manifest',
       lastSyncedAt: null,
     });
 
-    expect(summary.archives[6]).toMatchObject({
+    expect(summary.archives[8]).toMatchObject({
       name: 'cleanup-partial',
       scope: 'custom',
       status: 'partial',
@@ -235,7 +264,7 @@ describe('archive listing and formatting', () => {
       failures: 1,
     });
 
-    expect(summary.archives[7]).toMatchObject({
+    expect(summary.archives[9]).toMatchObject({
       name: 'legacy-manifest',
       scope: 'custom',
       status: 'partial',

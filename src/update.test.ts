@@ -2,7 +2,7 @@ import type { RequestListener } from 'node:http';
 
 import { NodeHttpClient, NodeServices } from '@effect/platform-node';
 import { Effect, Layer, Redacted } from 'effect';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
@@ -124,16 +124,48 @@ describe('managed archive updates', () => {
         makeArchiveConfig({ ...downloadOptions, url: 'https://github.com/acme' }, 'github'),
       ).pipe(Effect.provide(TestLayer), Effect.runPromise);
 
+      // Archive whose download succeeds, but stale cleanup fails on an escaping symlink.
+      const cleanupPartialRoot = path.join(outputDirectory, 'cleanup-partial');
+      const outside = await mkdtemp(path.join(tmpdir(), 'docsdown-update-outside-'));
+      temporaryDirectories.push(outside);
+      await mkdir(path.join(cleanupPartialRoot, 'content'), { recursive: true });
+      await writeFile(path.join(outside, 'secret.md'), 'outside');
+      await symlink(
+        path.join(outside, 'secret.md'),
+        path.join(cleanupPartialRoot, 'content', 'stale.md'),
+      );
+      await writeArchiveConfig(
+        cleanupPartialRoot,
+        makeArchiveConfig({ ...downloadOptions, url: `${server.origin}/docs` }, 'website'),
+      ).pipe(Effect.provide(TestLayer), Effect.runPromise);
+      await writeFile(
+        path.join(cleanupPartialRoot, 'manifest.json'),
+        JSON.stringify({
+          ownedFiles: [
+            {
+              path: 'content/stale.md',
+              kind: 'page',
+              url: `${server.origin}/docs/stale`,
+              sha256: 'a'.repeat(64),
+              bytes: 7,
+            },
+          ],
+        }),
+      );
+
       const authenticated = await updateDocumentationArchives({
         outputDirectory,
         githubToken: Redacted.make('runtime-only-token'),
       }).pipe(Effect.provide(TestLayer), Effect.runPromise);
-      expect(authenticated).toMatchObject({ configsFound: 5, archivesUpdated: 1 });
-      expect(authenticated.failures).toHaveLength(4);
+      expect(authenticated).toMatchObject({ configsFound: 6, archivesUpdated: 1 });
+      expect(authenticated.failures).toHaveLength(5);
       expect(authenticated.failures).toContainEqual({
         configPath: path.join(unparseableRoot, archiveConfigFilename),
         message: 'GitHub URLs must include an owner and repository',
       });
+      expect(authenticated.failures.map((failure) => failure.message).join('\n')).toContain(
+        '1 cleanup failure(s)',
+      );
       expect(authenticated.failures.map((failure) => failure.message).join('\n')).toContain(
         'Archive remained partial',
       );
