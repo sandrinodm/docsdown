@@ -354,4 +354,30 @@ describe('archive manifests', () => {
     expect(result.removed).toEqual([]);
     await expect(access(lockPath)).resolves.toBeUndefined();
   });
+
+  it.skipIf(process.platform === 'win32')(
+    'records and cleans up valid POSIX filenames containing colons',
+    async () => {
+      const root = await mkdtemp(path.join(tmpdir(), 'docsdown-manifest-colon-'));
+      temporaryDirectories.push(root);
+      const colonPage = path.join(root, 'content', 'guide:v2.md');
+      await mkdir(path.dirname(colonPage), { recursive: true });
+      await writeFile(colonPage, '# Guide v2\n');
+      await finalize(
+        root,
+        makeRun({
+          pagesDownloaded: 1,
+          files: [
+            describeArchiveFile(root, colonPage, {
+              kind: 'page',
+              url: 'https://github.com/acme/repo/blob/main/guide:v2.md',
+              content: '# Guide v2\n',
+            }),
+          ],
+        }),
+      );
+      const cleaned = await finalize(root, makeRun({ pagesDownloaded: 0, pages: [], files: [] }));
+      expect(cleaned.removed).toEqual(['content/guide:v2.md']);
+    },
+  );
 });

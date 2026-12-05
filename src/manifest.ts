@@ -224,13 +224,20 @@ const portableRelativePath = (rootDirectory: string, filePath: string): string =
   path.relative(rootDirectory, filePath).split(path.sep).join('/');
 
 /**
- * Rejects absolute, traversing, reserved, or non-canonical manifest paths before filesystem use.
+ * Windows drive-letter prefix (such as `C:` or `c:`) rejected from portable archive paths so
+ * drive-relative spellings like `C:.docsdown.lock` cannot alias root bookkeeping files on Windows.
+ */
+const WINDOWS_DRIVE_PREFIX_PATTERN = /^[a-z]:/i;
+
+/**
+ * Rejects absolute, traversing, drive-relative, reserved, or non-canonical manifest paths before
+ * filesystem use.
  */
 const isSafeArchivePath = (value: string): boolean => {
   if (
     !value ||
     value.includes('\\') ||
-    value.includes(':') ||
+    WINDOWS_DRIVE_PREFIX_PATTERN.test(value) ||
     path.posix.isAbsolute(value) ||
     value.endsWith('/')
   ) {
