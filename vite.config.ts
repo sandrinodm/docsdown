@@ -38,7 +38,7 @@ export default defineConfig({
       ...oxlintConfig.rules,
       // `FileSystem`, `HttpClient`, `NodeServices` and `NodeHttpClient` live in Effect's unstable
       // modules; docsdown builds on them by design, and pins `effect` and `@effect/platform-node`
-      // to `4.1.7` in `pnpm-workspace.yaml`.
+      // to `4.2.1` in `pnpm-workspace.yaml`.
       'effecttsgo/unstable-api-usage': 'off',
     },
     overrides: [
