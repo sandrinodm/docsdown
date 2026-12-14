@@ -1,6 +1,6 @@
 {
   "name": "docsdown",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "Download documentation websites and GitHub repositories as searchable local Markdown, including media.",
   "keywords": [
     "cli",
@@ -73,7 +73,7 @@
   "devEngines": {
     "packageManager": {
       "name": "pnpm",
-      "version": "12.25.1",
+      "version": "12.29.0",
       "onFail": "download"
     }
   },
