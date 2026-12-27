@@ -126,9 +126,10 @@ const options = {
   cwd: consumer,
 
   /**
-   * An unauthenticated run: a token from the CI environment must not reach the CLI.
+   * An unauthenticated run: a token from the CI environment must not reach the CLI. Rate-limit
+   * state stays inside the consumer project.
    */
-  env: { ...process.env, GITHUB_TOKEN: '' },
+  env: { ...process.env, XDG_CACHE_HOME: join(consumer, 'cache'), GITHUB_TOKEN: '' },
 
   /**
    * Fail instead of hanging on a stuck process.
@@ -151,6 +152,7 @@ assert.ok(
 const help = await runBin(['--help']);
 assert.ok(help.stdout.includes('docsdown'), 'The help names the command');
 assert.ok(help.stdout.includes('update'), 'The help lists the update subcommand');
+assert.ok(help.stdout.includes('resume'), 'The help lists the resume subcommand');
 assert.ok(help.stdout.includes('list'), 'The help lists the list subcommand');
 
 /**

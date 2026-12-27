@@ -1,17 +1,25 @@
+import type { ServerResponse } from 'node:http';
+
 import { Schema } from 'effect';
 import { execFile } from 'node:child_process';
+import { once } from 'node:events';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
-import { afterEach, describe, expect, it } from 'vite-plus/test';
+import { afterAll, afterEach, describe, expect, it } from 'vite-plus/test';
 
 import { JsonObject, readJson } from './json.fixture.ts';
 
 const execute = promisify(execFile);
 const temporaryDirectories: Array<string> = [];
 const cliPath = path.join(import.meta.dirname, 'cli.ts');
+
+/**
+ * Shared rate-limit state of these tests, kept out of the user's cache.
+ */
+const cacheDirectory = path.join(tmpdir(), `docsdown-cli-cache-${process.pid}`);
 
 const ListOutputSchema = Schema.fromJsonString(
   Schema.Struct({
@@ -37,14 +45,20 @@ const ListOutputSchema = Schema.fromJsonString(
 const runCli = (...args: Array<string>) =>
   execute(process.execPath, [cliPath, ...args], {
     cwd: path.resolve(import.meta.dirname, '..'),
-    env: { ...process.env, GITHUB_TOKEN: '' },
+    env: { ...process.env, XDG_CACHE_HOME: cacheDirectory, GITHUB_TOKEN: '' },
     timeout: 15_000,
   });
 
 const runCliIsolated = (cwd: string, home: string, ...args: Array<string>) =>
   execute(process.execPath, [cliPath, ...args], {
     cwd,
-    env: { ...process.env, HOME: home, USERPROFILE: home, GITHUB_TOKEN: '' },
+    env: {
+      ...process.env,
+      HOME: home,
+      USERPROFILE: home,
+      XDG_CACHE_HOME: cacheDirectory,
+      GITHUB_TOKEN: '',
+    },
     timeout: 15_000,
   });
 
@@ -94,6 +108,47 @@ const fixture = async () => {
   };
 };
 
+/**
+ * Serves a page with one image. The first request for the image goes to `onFirstImage`, later ones
+ * succeed.
+ */
+const imageSite = async (onFirstImage: (response: ServerResponse) => void) => {
+  const requests: Array<string | undefined> = [];
+  const server = createServer((request, response) => {
+    requests.push(request.url);
+    if (request.url === '/docs.md') {
+      response.writeHead(200, { 'content-type': 'text/markdown' });
+      response.end('# Docs\n\n![Logo](/logo.png)\n');
+      return;
+    }
+
+    if (request.url !== '/logo.png') {
+      response.writeHead(404).end('missing');
+      return;
+    }
+
+    if (requests.filter((url) => url === '/logo.png').length === 1) {
+      onFirstImage(response);
+      return;
+    }
+
+    response.writeHead(200, { 'content-type': 'image/png' }).end('png');
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const outputDirectory = await mkdtemp(path.join(tmpdir(), 'docsdown-cli-resume-'));
+  temporaryDirectories.push(outputDirectory);
+  return {
+    url: `http://127.0.0.1:${Object(server.address()).port}/docs`,
+    requests,
+    outputDirectory,
+    close: async () => {
+      server.closeAllConnections();
+      await promisify(server.close.bind(server))();
+    },
+  };
+};
+
 afterEach(async () => {
   await Promise.all(
     temporaryDirectories
@@ -101,6 +156,8 @@ afterEach(async () => {
       .map((directory) => rm(directory, { recursive: true, force: true })),
   );
 });
+
+afterAll(() => rm(cacheDirectory, { recursive: true, force: true }));
 
 describe('CLI migration compatibility', () => {
   it(
@@ -175,6 +232,69 @@ describe('CLI migration compatibility', () => {
         });
       } finally {
         await server.close();
+      }
+    },
+  );
+
+  it(
+    'paces separate processes together and shares their rate limit',
+    { timeout: 20_000 },
+    async () => {
+      const starts: Array<number> = [];
+      let isThrottled = false;
+      const server = createServer((_request, response) => {
+        starts.push(performance.now());
+        if (starts.length === 3) {
+          isThrottled = true;
+          response.writeHead(429, { 'retry-after': '3600' }).end('slow down');
+          return;
+        }
+
+        response.writeHead(404).end('missing');
+      });
+      await new Promise<void>((resolve) => {
+        server.listen(0, '127.0.0.1', resolve);
+      });
+      const address = server.address();
+      if (!address || typeof address === 'string') {
+        throw new Error('Missing CLI fixture address');
+      }
+
+      const root = await mkdtemp(path.join(tmpdir(), 'docsdown-cli-shared-'));
+      temporaryDirectories.push(root);
+      try {
+        const results = await Promise.allSettled(
+          ['first', 'second'].map((name) =>
+            runCli(
+              `http://127.0.0.1:${address.port}/docs`,
+              '--output',
+              path.join(root, name),
+              '--requests-per-second',
+              '2',
+            ),
+          ),
+        );
+        expect(isThrottled).toBe(true);
+        // Neither process sends anything after the third request was throttled.
+        expect(starts).toHaveLength(3);
+        // Starts are 500 ms apart; arrival times may deviate a little.
+        const gaps = starts.slice(1).map((start, index) => start - Number(starts[index]));
+        expect(Math.min(...gaps)).toBeGreaterThan(350);
+        for (const result of results) {
+          expect(result).toMatchObject({ status: 'rejected', reason: { code: 1 } });
+        }
+
+        const manifests = await Promise.all(
+          ['first', 'second'].map((name) =>
+            readJson(JsonObject, path.join(root, name, 'manifest.json')),
+          ),
+        );
+        for (const manifest of manifests) {
+          expect(manifest).toMatchObject({ status: 'partial', failures: [] });
+        }
+      } finally {
+        server.closeAllConnections();
+        server.close();
       }
     },
   );
@@ -408,6 +528,70 @@ describe('CLI migration compatibility', () => {
         await new Promise<void>((resolve, reject) => {
           server.close((error) => (error ? reject(error) : resolve()));
         });
+      }
+    },
+  );
+});
+
+describe('docsdown resume', () => {
+  // Windows ends a child process at once instead of delivering SIGINT to it.
+  it.skipIf(process.platform === 'win32')(
+    'continues after Ctrl+C without fetching saved pages again',
+    { timeout: 20_000 },
+    async () => {
+      const imageRequested = Promise.withResolvers<void>();
+      const site = await imageSite(() => imageRequested.resolve());
+      try {
+        const running = runCli(site.url, '--output', site.outputDirectory);
+        // The page is reported as downloaded once its file is saved.
+        const pageSaved = new Promise<void>((resolve) => {
+          running.child.stdout?.on('data', (chunk) => {
+            if (String(chunk).includes('Downloaded ')) {
+              resolve();
+            }
+          });
+        });
+        await Promise.all([imageRequested.promise, pageSaved]);
+        running.child.kill('SIGINT');
+        await expect(running).rejects.toMatchObject({
+          stdout: expect.stringContaining('Interrupted. Resume with docsdown resume --output '),
+        });
+
+        const resumed = await runCli('resume', '--output', site.outputDirectory);
+        expect(resumed.stdout).toContain(
+          'Saved 1 page(s), 0 discovery index(es), and 1 media file(s)',
+        );
+        expect(site.requests.filter((url) => url === '/docs.md')).toHaveLength(1);
+
+        await expect(runCli('resume', '--output', site.outputDirectory)).rejects.toMatchObject({
+          code: 1,
+          stderr: expect.stringContaining('no unfinished website download'),
+        });
+      } finally {
+        await site.close();
+      }
+    },
+  );
+
+  it(
+    'exits with an error and the resume command after a deferral',
+    { timeout: 20_000 },
+    async () => {
+      const site = await imageSite((response) => {
+        response.writeHead(429, { 'retry-after': '1' }).end();
+      });
+      try {
+        await expect(
+          runCli(site.url, '--output', site.outputDirectory, '--max-rate-limit-wait', '0'),
+        ).rejects.toMatchObject({
+          code: 1,
+          stdout: expect.stringContaining('Wait budget exceeded  1 pages saved'),
+          stderr: expect.stringContaining('Resume with docsdown resume --output '),
+        });
+        const listed = await runCli('list', '--output', site.outputDirectory, '--json');
+        expect(listed.stdout).toContain('"resumable": true');
+      } finally {
+        await site.close();
       }
     },
   );

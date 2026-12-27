@@ -25,6 +25,7 @@ pnpx docsdown https://orpc.unnoq.com/docs --local
 - [Usage](#usage)
 - [Listing archives](#listing-archives)
 - [Updating archives](#updating-archives)
+- [Rate limits and resuming](#rate-limits-and-resuming)
 - [Using with AI coding agents](#using-with-ai-coding-agents)
 - [How content is acquired](#how-content-is-acquired)
 - [Output structure](#output-structure)
@@ -114,6 +115,7 @@ docsdown <url> --global
 ```text
 docsdown <url> (--local | --global | --output <directory>) [options]
 docsdown update (--local | --global | --output <directory>)
+docsdown resume --output <directory>
 docsdown list [--local] [--global] [--json]
 docsdown list --output <directory> [--json]
 ```
@@ -162,13 +164,16 @@ Single-page downloads do not probe or follow LLM discovery indexes.
 
 ### Download a large documentation site
 
-docsdown follows the complete selected documentation scope by default. Reduce request concurrency when a large site is rate-sensitive:
+docsdown follows the complete selected documentation scope by default. For a rate-sensitive site, use one request at a time and space out the requests, here to one every two seconds:
 
 ```bash
 pnpx docsdown https://example.com/docs \
-  --concurrency 3 \
+  --concurrency 1 \
+  --requests-per-second 0.5 \
   --output ./docs/example
 ```
+
+See [Rate limits and resuming](#rate-limits-and-resuming) for what happens when a site asks docsdown to slow down.
 
 Use `--max-pages` only when you intentionally want to stop after a fixed number of pages. Limited runs are marked as truncated and do not remove stale files.
 
@@ -290,7 +295,7 @@ Pass `--json` for machine-readable output that coding agents and scripts can par
 pnpx docsdown list --json
 ```
 
-Each entry in `archives` includes `name`, `scope`, `path`, `contentPath`, `configPath`, `manifestPath`, `source`, `provider`, `lastSyncedAt`, `status`, `pagesDownloaded`, `indexesDownloaded`, `mediaDownloaded`, `truncated`, and `failures`. Invalid `docsdown.json` files are reported in `invalid` without hiding healthy archives.
+Each entry in `archives` includes `name`, `scope`, `path`, `contentPath`, `configPath`, `manifestPath`, `source`, `provider`, `lastSyncedAt`, `status`, `pagesDownloaded`, `indexesDownloaded`, `mediaDownloaded`, `truncated`, and `failures`. Archives whose latest run was rate limited also have a `rateLimit` object with `throttledResponses`, `cooldownMs`, `pending`, `earliestRetryAt`, and `resumable`. Invalid `docsdown.json` files are reported in `invalid` without hiding healthy archives.
 
 ## Updating archives
 
@@ -312,6 +317,8 @@ Every completed download writes a token-free `docsdown.json` beside `manifest.js
 }
 ```
 
+`options` also holds `requestsPerSecond`, `maxRateLimitWait`, and `maxPages` when they were set.
+
 `docsdown update` requires `--local`, `--global`, or `--output <directory>` so updates stay explicit:
 
 ```bash
@@ -329,6 +336,22 @@ Private repositories still require a runtime token:
 ```bash
 GITHUB_TOKEN=github_pat_... pnpx docsdown update --local
 ```
+
+## Rate limits and resuming
+
+An HTTP 429 response, or a 503 with `Retry-After`, pauses every request to that origin. docsdown waits for as long as `Retry-After` says, or 30 seconds and longer on each repeat when the header is missing. It then continues with one request at a time and speeds up again as requests succeed. Other origins, such as a media CDN, carry on in the meantime. docsdown processes of the same user share these pauses, so two downloads from one site do not work against each other.
+
+By default docsdown waits at most 300 seconds per origin in one run. Change that with `--max-rate-limit-wait <seconds>`; `0` never waits. When the limit is reached, or a page is still rate limited after four attempts, docsdown saves what it has, marks the archive as `partial`, and exits with an error.
+
+An interrupted or rate-limited website download can be continued:
+
+```bash
+pnpx docsdown resume --output ./docs/example
+```
+
+`resume` takes the exact directory of one archive, also for archives created with `--local` or `--global`. It uses the original options, keeps the pages that were saved, and downloads only what is left. Saved files that you deleted are downloaded again, and files that you edited are kept. It does not send requests before the server's deadline has passed.
+
+GitHub downloads cannot be resumed; run them again with a `GITHUB_TOKEN` for a higher limit. `docsdown update` always starts a full refresh.
 
 ## Using with AI coding agents
 
@@ -419,20 +442,22 @@ Common aliases of one page, such as `/guide`, `/guide/`, `/guide.md`, and `/guid
 
 ### Download options
 
-| Option                     | Default | Description                                                                                         |
-| -------------------------- | ------: | --------------------------------------------------------------------------------------------------- |
-| `--local, -l`              |     off | Store the archive beneath `./.docs/<name>`.                                                         |
-| `--global, -g`             |     off | Store the archive beneath `~/.docsdown/<name>`.                                                     |
-| `--output, -o <directory>` |    none | Custom exact destination directory for this archive (mutually exclusive with `--local`/`--global`). |
-| `--name, -n <name>`        | derived | Archive folder name beneath `--local` or `--global` (cannot be combined with `--output`).           |
-| `--concurrency, -c <n>`    |     `2` | Maximum simultaneous page, discovery index, or media requests within one archive.                   |
-| `--max-pages <n>`          |    none | Optional ceiling for selected or crawled Markdown pages; omitted downloads the full scope.          |
-| `--max-media-mb <n>`       |   `100` | Maximum size of one referenced media file.                                                          |
-| `--single-page`            |     off | Stops after one selected page; use a GitHub blob URL to select an exact repository file.            |
-| `--keep-stale`             |     off | Disables stale-file deletion for this archive while retaining ownership metadata.                   |
-| `--verbose`                |     off | Prints probes, requests, and skipped media.                                                         |
-| `--provider <provider>`    |  `auto` | Selects `auto`, `website`, or `github`.                                                             |
-| `--include <path>`         |    none | Adds a GitHub path to the selection; repeat the flag for multiple paths.                            |
+| Option                            | Default | Description                                                                                         |
+| --------------------------------- | ------: | --------------------------------------------------------------------------------------------------- |
+| `--local, -l`                     |     off | Store the archive beneath `./.docs/<name>`.                                                         |
+| `--global, -g`                    |     off | Store the archive beneath `~/.docsdown/<name>`.                                                     |
+| `--output, -o <directory>`        |    none | Custom exact destination directory for this archive (mutually exclusive with `--local`/`--global`). |
+| `--name, -n <name>`               | derived | Archive folder name beneath `--local` or `--global` (cannot be combined with `--output`).           |
+| `--concurrency, -c <n>`           |     `2` | Maximum simultaneous page, discovery index, or media requests within one archive.                   |
+| `--requests-per-second <n>`       |    none | Limits request starts per second and origin, such as `0.5`.                                         |
+| `--max-rate-limit-wait <seconds>` |   `300` | Longest total wait for rate limits of one origin; `0` never waits.                                  |
+| `--max-pages <n>`                 |    none | Optional ceiling for selected or crawled Markdown pages; omitted downloads the full scope.          |
+| `--max-media-mb <n>`              |   `100` | Maximum size of one referenced media file.                                                          |
+| `--single-page`                   |     off | Stops after one selected page; use a GitHub blob URL to select an exact repository file.            |
+| `--keep-stale`                    |     off | Disables stale-file deletion for this archive while retaining ownership metadata.                   |
+| `--verbose`                       |     off | Prints probes, requests, and skipped media.                                                         |
+| `--provider <provider>`           |  `auto` | Selects `auto`, `website`, or `github`.                                                             |
+| `--include <path>`                |    none | Adds a GitHub path to the selection; repeat the flag for multiple paths.                            |
 
 ### Update options
 
@@ -443,6 +468,12 @@ Exactly one of `--local`, `--global`, or `--output` is required:
 | `--local, -l`              |     off | Refresh every configured archive beneath `./.docs`.        |
 | `--global, -g`             |     off | Refresh every configured archive beneath `~/.docsdown`.    |
 | `--output, -o <directory>` |    none | Custom directory searched recursively for `docsdown.json`. |
+
+### Resume options
+
+| Option                     | Default | Description                                            |
+| -------------------------- | ------: | ------------------------------------------------------ |
+| `--output, -o <directory>` |    none | Exact directory of the archive to continue (required). |
 
 ### List options
 
@@ -466,7 +497,7 @@ The Effect CLI runtime also supplies `--help`, `--version`, shell completions, l
 - GitHub branch names containing `/` are ambiguous in browser tree URLs. Prefer a commit SHA, a tag without slashes, or a raw-content URL.
 - GitHub recursive tree responses are limited by GitHub to 100,000 entries and 7 MB. A truncated response creates a partial manifest and never triggers cleanup.
 - Cross-scope links remain remote when their target page is not part of the archive.
-- Sites may block or rate-limit automated requests. Each request times out after 30 seconds, and timeouts, network errors, and HTTP 408, 429, 502, 503, and 504 responses share a budget of three retries with exponential backoff. Reduce `--concurrency` when a site still rate-limits, and respect the site's terms and robots policy.
+- Sites may block or rate-limit automated requests. Each request times out after 30 seconds. Timeouts, network errors, and HTTP 408, 429, 502, 503, and 504 responses share a budget of three retries per page. Rate limits are waited out as described in [Rate limits and resuming](#rate-limits-and-resuming). Respect the site's terms and robots policy.
 - `docsdown` is currently pre-1.0.
 
 ## Security

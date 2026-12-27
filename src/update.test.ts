@@ -6,7 +6,7 @@ import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promis
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
-import { afterEach, describe, expect, it } from 'vite-plus/test';
+import { afterEach, describe, expect, it, vi } from 'vite-plus/test';
 
 import type { DocumentationDownloadOptions } from './providers.ts';
 
@@ -16,6 +16,7 @@ import {
   makeArchiveConfig,
   writeArchiveConfig,
 } from './config.ts';
+import { simulatedTransport, tooManyRequests } from './http-transport.fixture.ts';
 import { downloadAndConfigure, updateDocumentationArchives } from './update.ts';
 
 const TestLayer = Layer.mergeAll(NodeServices.layer, NodeHttpClient.layerFetch);
@@ -218,5 +219,46 @@ describe('managed archive updates', () => {
       await server.close();
       await partialServer.close();
     }
+  });
+
+  it('shares one scheduler across archives and reports the deferred ones', async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const root = await mkdtemp(path.join(tmpdir(), 'docsdown-update-throttled-'));
+    temporaryDirectories.push(root);
+    const { layer, requests } = simulatedTransport(() => tooManyRequests('3600'));
+    const layers = Layer.mergeAll(NodeServices.layer, layer());
+    const archives = ['first', 'second'].map((name) => ({
+      name,
+      directory: path.join(root, name),
+      url: `https://docs.example.com/${name}`,
+    }));
+    const writes = archives.map(({ directory, url }) => {
+      const config = makeArchiveConfig(
+        {
+          url,
+          outputDirectory: directory,
+          concurrency: 1,
+          maxMediaBytes: 1000,
+          singlePage: true,
+          keepStale: false,
+          verbose: false,
+          provider: 'website',
+        },
+        'website',
+      );
+      return writeArchiveConfig(directory, config).pipe(Effect.provide(layers), Effect.runPromise);
+    });
+    await Promise.all(writes);
+
+    const summary = await updateDocumentationArchives({ outputDirectory: root }).pipe(
+      Effect.provide(layers),
+      Effect.runPromise,
+    );
+    expect(requests).toHaveLength(1);
+    expect(summary).toMatchObject({ configsFound: 2, archivesUpdated: 0 });
+    expect(summary.failures.map(({ message }) => message)).toEqual([
+      expect.stringContaining('1 item(s) deferred by a rate limit until'),
+      expect.stringContaining('1 item(s) deferred by a rate limit until'),
+    ]);
   });
 });

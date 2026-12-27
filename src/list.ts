@@ -7,9 +7,11 @@ import type { ArchiveConfig } from './config.ts';
 import type { DestinationScope, ListDestinationTarget } from './destination.ts';
 import type { OutputBoundaryError } from './output-boundary.ts';
 import type { ProviderKind } from './providers.ts';
+import type { RateLimitReport } from './rate-limit-report.ts';
 
 import { discoverArchiveConfigs } from './config.ts';
 import { encodeIndentedJsonFile } from './json-text.ts';
+import { omitUndefined } from './omit-undefined.ts';
 import { makeOutputBoundary } from './output-boundary.ts';
 
 /**
@@ -133,6 +135,11 @@ export type ListedArchive = {
    * manifest.
    */
   readonly failures: number | null;
+
+  /**
+   * How rate limits affected the latest run, present when they did.
+   */
+  readonly rateLimit?: RateLimitReport;
 };
 
 /**
@@ -215,6 +222,38 @@ const ManifestSummarySchema = Schema.fromJsonString(
      * Recorded page, media, or transport failures from the latest run.
      */
     failures: Schema.Array(Schema.Unknown),
+
+    /**
+     * Optional rate-limit outcome, recorded when a server throttled the run.
+     */
+    rateLimit: Schema.optionalKey(
+      Schema.Struct({
+        /**
+         * Responses that paused an origin.
+         */
+        throttledResponses: Schema.Finite,
+
+        /**
+         * Milliseconds spent waiting for cooldowns.
+         */
+        cooldownMs: Schema.Finite,
+
+        /**
+         * Work left for later.
+         */
+        pending: Schema.Finite,
+
+        /**
+         * ISO-8601 time the first paused origin reopens.
+         */
+        earliestRetryAt: Schema.NullOr(Schema.String),
+
+        /**
+         * Whether `docsdown resume` can continue.
+         */
+        resumable: Schema.Boolean,
+      }),
+    ),
 
     /**
      * Optional stale-file cleanup report containing any cleanup failures that made the run partial.
@@ -377,6 +416,7 @@ const buildListedArchive = (
     mediaDownloaded: manifest.mediaDownloaded,
     truncated: manifest.truncated,
     failures: manifest.failures.length + cleanupFailures,
+    ...omitUndefined({ rateLimit: manifest.rateLimit }),
   };
 };
 
@@ -468,6 +508,10 @@ const formatSyncLine = (archive: ListedArchive): string => {
 
   if (archive.failures) {
     details.push(`${archive.failures} failure(s)`);
+  }
+
+  if (archive.rateLimit && archive.rateLimit.pending > 0) {
+    details.push(`${archive.rateLimit.pending} pending after a rate limit`);
   }
 
   return `  Last synced: ${sanitizeTerminalText(archive.lastSyncedAt)} (${details.join(', ')})`;
