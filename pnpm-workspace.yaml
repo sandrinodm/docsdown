@@ -2,15 +2,15 @@ catalogMode: prefer
 
 catalog:
   '@effect/platform-node': 4.2.1
-  '@effect/tsgo': 0.78.0
+  '@effect/tsgo': 0.79.0
   '@types/mdast': 4.0.4
   '@types/node': 26.6.12
   '@vitest/coverage-v8': 5.1.2
   '@yieldkit/oxlint-config': 0.7.0
   effect: 4.2.1
-  typescript: ^7.0.2
-  vite: npm:@voidzero-dev/vite-plus-core@8.4.2000
-  vite-plus: 1.10.0
+  typescript: ^7.1.2
+  vite: npm:@voidzero-dev/vite-plus-core@8.4.4001
+  vite-plus: 1.11.1
   # Match the Vitest runner bundled by Vite+ with the same coverage provider version.
   vitest: 5.1.2
 overrides:
@@ -25,11 +25,3 @@ allowBuilds:
   esbuild: true
 minimumReleaseAgeExclude:
   - '@yieldkit/oxlint-config@0.7.0'
-  - '@effect/tsgo-win32-x64@0.78.0'
-  - '@effect/tsgo-win32-arm64@0.78.0'
-  - '@effect/tsgo-linux-x64@0.78.0'
-  - '@effect/tsgo-linux-arm64@0.78.0'
-  - '@effect/tsgo-linux-arm@0.78.0'
-  - '@effect/tsgo-darwin-x64@0.78.0'
-  - '@effect/tsgo-darwin-arm64@0.78.0'
-  - '@effect/tsgo@0.78.0'
