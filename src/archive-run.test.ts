@@ -9,7 +9,8 @@ import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vite-plus/test';
 
-import { ArchiveRunError, runArchive } from './archive-run.ts';
+import { runArchive } from './archive-run.ts';
+import { ArchiveRunError } from './archive-run.types.ts';
 import { JsonObject, parseJson, readJson } from './json.fixture.ts';
 
 /**

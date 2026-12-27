@@ -3,10 +3,12 @@ import { createHash, randomUUID } from 'node:crypto';
 import * as path from 'node:path';
 
 import type { OutputBoundary } from './output-boundary.ts';
+import type { RateLimitReport } from './rate-limit-report.ts';
 
 import { ARCHIVE_LOCK_FILENAME } from './archive-lock.ts';
 import { archiveConfigFilename, legacyArchiveConfigFilename } from './config.ts';
 import { encodeIndentedJsonFile } from './json-text.ts';
+import { omitUndefined } from './omit-undefined.ts';
 import { makeOutputBoundary } from './output-boundary.ts';
 
 /**
@@ -145,6 +147,11 @@ export interface ManifestRun {
    * Whether an otherwise successful crawl may remove stale owned files.
    */
   readonly cleanupEnabled: boolean;
+
+  /**
+   * Rate-limit outcome; pending work makes the run partial.
+   */
+  readonly rateLimit?: RateLimitReport;
 }
 
 /**
@@ -196,6 +203,11 @@ type CleanupResult =
 const manifestFilename = 'manifest.json';
 
 /**
+ * Stable filename for the progress of an unfinished website download.
+ */
+export const RESUME_CHECKPOINT_FILENAME = '.docsdown-resume.json';
+
+/**
  * Root files that hold archive bookkeeping rather than downloaded content.
  */
 const bookkeepingFilenames: ReadonlySet<string> = new Set([
@@ -203,12 +215,13 @@ const bookkeepingFilenames: ReadonlySet<string> = new Set([
   archiveConfigFilename,
   legacyArchiveConfigFilename,
   ARCHIVE_LOCK_FILENAME,
+  RESUME_CHECKPOINT_FILENAME,
 ]);
 
 /**
  * Computes the content digest used to detect local changes before deletion.
  */
-const digest = (content: string | Uint8Array): string =>
+export const contentDigest = (content: string | Uint8Array): string =>
   createHash('sha256').update(content).digest('hex');
 
 /**
@@ -267,7 +280,7 @@ const SHA256_HEX_PATTERN = /^[a-f0-9]{64}$/;
 /**
  * Digest-bearing ownership record accepted from an untrusted manifest.
  */
-const ArchiveFileSchema = Schema.Struct({
+export const ArchiveFileSchema = Schema.Struct({
   /**
    * Portable path relative to the archive root; unsafe or bookkeeping paths are rejected.
    */
@@ -405,7 +418,7 @@ export const describeArchiveFile = (
   path: portableRelativePath(rootDirectory, filePath),
   kind: resource.kind,
   url: resource.url,
-  sha256: digest(resource.content),
+  sha256: contentDigest(resource.content),
   bytes: byteLength(resource.content),
 });
 
@@ -423,7 +436,7 @@ const cleanStaleFile = (outputBoundary: OutputBoundary, rootDirectory: string, f
     }
 
     const content = yield* outputBoundary.readFile(destination);
-    if (digest(content) !== file.sha256) {
+    if (contentDigest(content) !== file.sha256) {
       return { state: 'preserved', file } as const;
     }
 
@@ -458,7 +471,8 @@ export const finalizeManifest = Effect.fn('finalizeManifest')(function* (
   const staleFiles = previousOwned.filter((file) => !currentPaths.has(file.path));
 
   // Stale files are only removed after a complete run, so a partial crawl can never delete good content.
-  const crawlSucceeded = run.failures.length === 0 && !run.truncated;
+  const isDeferred = run.rateLimit !== undefined && run.rateLimit.pending > 0;
+  const crawlSucceeded = run.failures.length === 0 && !run.truncated && !isDeferred;
   const cleanupEligible = crawlSucceeded && run.cleanupEnabled;
   const cleanupResults = cleanupEligible
     ? yield* Effect.forEach(
@@ -511,6 +525,7 @@ export const finalizeManifest = Effect.fn('finalizeManifest')(function* (
     strategies: run.strategies,
     failures: run.failures,
     truncated: run.truncated,
+    ...omitUndefined({ rateLimit: run.rateLimit }),
     files: currentFiles,
     ownedFiles,
     cleanup: {

@@ -2,7 +2,7 @@ import type { Redacted } from 'effect';
 
 import { Effect } from 'effect';
 
-import type { ArchiveRunSummary } from './archive-run.ts';
+import type { ArchiveRunSummary } from './archive-run.types.ts';
 
 import { downloadSite } from './downloader.ts';
 import { InvalidOptionsError, parseInput } from './errors.ts';
@@ -46,6 +46,16 @@ export interface DownloadOptions {
    * Maximum number of simultaneous page, discovery index, or media requests.
    */
   readonly concurrency: number;
+
+  /**
+   * Request starts per second and origin; omission leaves normal traffic unpaced.
+   */
+  readonly requestsPerSecond?: number;
+
+  /**
+   * Seconds to wait out cooldowns of one origin before deferring its work; defaults to 300.
+   */
+  readonly maxRateLimitWait?: number;
 
   /**
    * Optional hard page limit; omission allows discovery to exhaust the selected scope.
@@ -105,6 +115,21 @@ export interface DocumentationDownloadOptions extends DownloadOptions {
 const validateDownloadOptions = (options: DownloadOptions): string | undefined => {
   if (!Number.isInteger(options.concurrency) || options.concurrency < 1) {
     return '--concurrency must be an integer of at least 1';
+  }
+
+  const { requestsPerSecond, maxRateLimitWait } = options;
+  if (
+    requestsPerSecond !== undefined &&
+    !(Number.isFinite(requestsPerSecond) && requestsPerSecond > 0)
+  ) {
+    return '--requests-per-second must be a finite number greater than 0';
+  }
+
+  if (
+    maxRateLimitWait !== undefined &&
+    !(Number.isSafeInteger(maxRateLimitWait) && maxRateLimitWait >= 0)
+  ) {
+    return '--max-rate-limit-wait must be an integer of at least 0';
   }
 
   if (

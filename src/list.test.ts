@@ -62,6 +62,42 @@ describe('archive listing and formatting', () => {
     expect(Schema.decodeSync(Schema.fromJsonString(JsonObject))(encoded)).toEqual(summary);
   });
 
+  it('reports work left over by a rate limit', async () => {
+    const root = await makeTempDir('docsdown-list-rate-limit-');
+    const rateLimit = {
+      throttledResponses: 4,
+      cooldownMs: 210_000,
+      pending: 17,
+      earliestRetryAt: '2026-12-27T12:00:00.000Z',
+      resumable: true,
+    };
+    const manifest = {
+      status: 'partial',
+      downloadedAt: '2026-12-27T11:00:00.000Z',
+      pagesDownloaded: 96,
+      mediaDownloaded: 0,
+      truncated: false,
+      failures: [],
+      rateLimit,
+    };
+    await writeConfig(root, 'https://example.com/docs', 'website');
+    await writeFile(path.join(root, 'manifest.json'), JSON.stringify(manifest));
+    const summary = await run(
+      listDocumentationArchives([{ scope: 'custom', rootDirectory: root }]),
+    );
+    expect(summary.archives[0]?.rateLimit).toEqual(rateLimit);
+    expect(formatArchiveList(summary)).toContain('17 pending after a rate limit');
+
+    await writeFile(
+      path.join(root, 'manifest.json'),
+      JSON.stringify({ ...manifest, status: 'success', rateLimit: { ...rateLimit, pending: 0 } }),
+    );
+    const recovered = await run(
+      listDocumentationArchives([{ scope: 'custom', rootDirectory: root }]),
+    );
+    expect(formatArchiveList(recovered)).not.toContain('pending');
+  });
+
   it('distinguishes missing, corrupt, redirected, and cleanup-failure manifests across scopes', async () => {
     const root = await makeTempDir('docsdown-list-multi-');
     const outside = await makeTempDir('docsdown-list-outside-');

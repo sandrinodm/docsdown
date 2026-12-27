@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 import { NodeHttpClient, NodeRuntime, NodeServices } from '@effect/platform-node';
-import { Config, Console, Data, Effect, Layer, Option, Redacted } from 'effect';
+import { Config, Console, Data, Effect, FileSystem, Layer, Option, Redacted } from 'effect';
 import { Argument, CliError, Command, Flag } from 'effect/cli';
+import { homedir } from 'node:os';
 
 import type { DownloadSummary } from './providers.ts';
 import type { UpdateDocumentationSummary } from './update.ts';
@@ -9,16 +10,21 @@ import type { UpdateDocumentationSummary } from './update.ts';
 import { archiveConfigFilename } from './config.ts';
 import {
   acquireDownloadDestination,
+  expandHomePath,
   GLOBAL_DOCS_DIRECTORY,
   LOCAL_DOCS_DIRECTORY,
   resolveListTargets,
   resolveUpdateDestination,
 } from './destination.ts';
 import { InvalidOptionsError } from './errors.ts';
-import { resilientHttpClientLayer } from './http.ts';
+import { defaultHttpResiliencePolicy, resilientHttpClientLayer } from './http.ts';
 import { encodeArchiveListJson, formatArchiveList, listDocumentationArchives } from './list.ts';
 import { omitUndefined } from './omit-undefined.ts';
 import { packageVersion } from './package.ts';
+import { describeDeferral } from './rate-limit-report.ts';
+import { DEFAULT_MAX_RATE_LIMIT_WAIT_SECONDS } from './request-policy.ts';
+import { resumeArchive } from './resume.ts';
+import { makeSharedOriginStore, originStateDirectory } from './shared-origin-store.ts';
 import { downloadAndConfigure, updateDocumentationArchives } from './update.ts';
 
 /**
@@ -99,6 +105,26 @@ const concurrencyFlag = Flag.Int('concurrency').pipe(
 );
 
 /**
+ * Optional request rate for sites that need steady, slow traffic.
+ */
+const requestsPerSecondFlag = Flag.Finite('requests-per-second').pipe(
+  Flag.optional,
+  Flag.withDescription(
+    'Optional limit for request starts per second and origin, such as 0.5; omitted sends requests unpaced',
+  ),
+);
+
+/**
+ * Optional cap on the time spent waiting for rate limits to end.
+ */
+const maxRateLimitWaitFlag = Flag.Int('max-rate-limit-wait').pipe(
+  Flag.optional,
+  Flag.withDescription(
+    `Seconds to wait out rate limits of one origin before saving a partial archive (default ${DEFAULT_MAX_RATE_LIMIT_WAIT_SECONDS}); 0 never waits`,
+  ),
+);
+
+/**
  * Optional crawl ceiling for callers that intentionally want a partial archive.
  */
 const maxPagesFlag = Flag.Int('max-pages').pipe(
@@ -171,6 +197,16 @@ const githubToken = Config.option(Config.Redacted('GITHUB_TOKEN')).pipe(
 );
 
 /**
+ * Download that saved a partial archive because its source stayed rate limited.
+ */
+class IncompleteDownloadError extends Data.TaggedError('IncompleteDownloadError')<{
+  /**
+   * Explanation shown after the download summary.
+   */
+  readonly message: string;
+}> {}
+
+/**
  * Aggregate outcome of an update run in which at least one archive stayed partial or failed.
  */
 class IncompleteUpdateError extends Data.TaggedError('IncompleteUpdateError')<{
@@ -230,6 +266,18 @@ const printDownloadSummary = (summary: DownloadSummary) =>
   });
 
 /**
+ * Fails a download that left work behind because of a rate limit; succeeds otherwise.
+ */
+const failDeferredDownload = (
+  summary: DownloadSummary,
+): Effect.Effect<void, IncompleteDownloadError> => {
+  const deferral = describeDeferral(summary);
+  return deferral === undefined
+    ? Effect.void
+    : Effect.fail(new IncompleteDownloadError({ message: deferral }));
+};
+
+/**
  * Fails an update run that found no archives or could not refresh all of them; succeeds otherwise.
  */
 const failIncompleteUpdate = (
@@ -265,6 +313,8 @@ const downloadCommand = Command.make('docsdown', {
   outputDirectory: outputFlag,
   name: nameFlag,
   concurrency: concurrencyFlag,
+  requestsPerSecond: requestsPerSecondFlag,
+  maxRateLimitWait: maxRateLimitWaitFlag,
   maxPages: maxPagesFlag,
   maxMediaMb: maxMediaMbFlag,
   singlePage: singlePageFlag,
@@ -281,6 +331,8 @@ const downloadCommand = Command.make('docsdown', {
       outputDirectory,
       name,
       concurrency,
+      requestsPerSecond,
+      maxRateLimitWait,
       maxPages,
       maxMediaMb,
       singlePage,
@@ -312,9 +364,15 @@ const downloadCommand = Command.make('docsdown', {
             verbose,
             provider,
             githubPaths: include,
-            ...omitUndefined({ maxPages: Option.getOrUndefined(maxPages), githubToken: token }),
+            ...omitUndefined({
+              requestsPerSecond: Option.getOrUndefined(requestsPerSecond),
+              maxRateLimitWait: Option.getOrUndefined(maxRateLimitWait),
+              maxPages: Option.getOrUndefined(maxPages),
+              githubToken: token,
+            }),
           });
           yield* printDownloadSummary(summary);
+          return yield* failDeferredDownload(summary);
         }),
       ).pipe(asUserError),
   ),
@@ -358,6 +416,32 @@ const updateCommand = Command.make(
 );
 
 /**
+ * Exact archive directory continued by `docsdown resume`.
+ */
+const resumeOutputFlag = Flag.String('output').pipe(
+  Flag.withAlias('o'),
+  Flag.withDescription('Exact directory of the archive to continue'),
+);
+
+/**
+ * Recovery subcommand that continues one website download stopped by a rate limit or interruption.
+ */
+const resumeCommand = Command.make(
+  'resume',
+  { outputDirectory: resumeOutputFlag },
+  ({ outputDirectory }) =>
+    Effect.gen(function* () {
+      const summary = yield* resumeArchive(yield* expandHomePath(outputDirectory));
+      yield* printDownloadSummary(summary);
+      return yield* failDeferredDownload(summary);
+    }).pipe(asUserError),
+).pipe(
+  Command.withDescription(
+    'Continue one website download that was interrupted or stopped by a rate limit, using its original options',
+  ),
+);
+
+/**
  * Discovery subcommand that lists installed documentation archives, their paths, and sync metadata.
  */
 const listCommand = Command.make(
@@ -385,17 +469,33 @@ const listCommand = Command.make(
 );
 
 /**
- * Public CLI command supporting direct downloads, managed updates, and archive discovery.
+ * Public CLI command supporting direct downloads, managed updates, resuming, and archive discovery.
  */
-export const cli = downloadCommand.pipe(Command.withSubcommands([updateCommand, listCommand]));
+export const cli = downloadCommand.pipe(
+  Command.withSubcommands([updateCommand, resumeCommand, listCommand]),
+);
 
 /**
- * Production adapters for filesystem, terminal, and Fetch-based HTTP with per-request timeouts and
- * transient retries.
+ * Fetch-based HTTP with per-request timeouts, retries, and rate limits shared with other docsdown
+ * processes of this user.
  */
-const MainLayer = Layer.mergeAll(
-  NodeServices.layer,
-  resilientHttpClientLayer().pipe(Layer.provide(NodeHttpClient.layerFetch)),
-);
+const HttpLayer = Layer.unwrap(
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const directory = originStateDirectory({
+      platform: process.platform,
+      homeDirectory: homedir(),
+      variables: process.env,
+    });
+    return resilientHttpClientLayer(defaultHttpResiliencePolicy, {
+      makeStore: (now) => makeSharedOriginStore({ fileSystem, directory, now }),
+    });
+  }),
+).pipe(Layer.provide([NodeHttpClient.layerFetch, NodeServices.layer]));
+
+/**
+ * Production adapters for filesystem, terminal, and HTTP.
+ */
+const MainLayer = Layer.mergeAll(NodeServices.layer, HttpLayer);
 
 Command.run(cli, { version: packageVersion }).pipe(Effect.provide(MainLayer), NodeRuntime.runMain);

@@ -49,7 +49,7 @@ rg -n --glob '*.md' --glob '*.mdx' 'symbol|concept' path/to/archive
 
 Read matching pages and the linked guides needed to understand the API's constraints and examples. Include supplemental archives in the search when present. Keep the lookup focused on the libraries involved in the change.
 
-Before concluding that documentation or an API is absent, check the archive's scope, `truncated`, and `failures` in its manifest. An archive of one product's URL subtree can exclude related products. A partial archive can still contain useful reference pages. Follow archive notes to recovered copies when filename collisions or download gaps are documented, and check page provenance and titles to distinguish similarly named functions and types.
+Before concluding that documentation or an API is absent, check the archive's scope, `truncated`, and `failures` in its manifest. An archive of one product's URL subtree can exclude related products. A partial archive can still contain useful reference pages. When `rateLimit.resumable` is true, `docsdown resume --output <archive path>` downloads the missing pages; suggest it instead of a full update. Follow archive notes to recovered copies when filename collisions or download gaps are documented, and check page provenance and titles to distinguish similarly named functions and types.
 
 ## Use the documentation during development
 

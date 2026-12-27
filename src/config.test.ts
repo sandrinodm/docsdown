@@ -10,6 +10,7 @@ import type { DocumentationDownloadOptions } from './providers.ts';
 import { ARCHIVE_LOCK_FILENAME } from './archive-lock.ts';
 import {
   archiveConfigFilename,
+  decodeArchiveConfig,
   discoverArchiveConfigs,
   legacyArchiveConfigFilename,
   makeArchiveConfig,
@@ -69,6 +70,15 @@ describe('archive update configuration', () => {
     const { maxPages: _maxPages, ...unlimitedOptions } = options;
     const unlimited = makeArchiveConfig(unlimitedOptions, 'github');
     expect(unlimited.options).not.toHaveProperty('maxPages');
+    expect(unlimited.options).not.toHaveProperty('requestsPerSecond');
+    expect(unlimited.options).not.toHaveProperty('maxRateLimitWait');
+
+    const paced = makeArchiveConfig(
+      { ...options, requestsPerSecond: 0.5, maxRateLimitWait: 0 },
+      'github',
+    );
+    await run(writeArchiveConfig(archiveRoot, paced));
+    await expect(run(readArchiveConfig(configPath))).resolves.toEqual(paced);
   });
 
   it('reports malformed and schema-invalid configs and tolerates a missing output directory', async () => {
@@ -99,6 +109,16 @@ describe('archive update configuration', () => {
     );
     await expect(run(discoverArchiveConfigs(path.join(root, 'missing')))).resolves.toEqual([]);
   });
+
+  it.each([{ requestsPerSecond: 0 }, { maxRateLimitWait: -1 }, { maxRateLimitWait: 1.5 }])(
+    'rejects %j in a configuration',
+    async (invalid) => {
+      const config = makeArchiveConfig(options, 'website');
+      const source = JSON.stringify({ ...config, options: { ...config.options, ...invalid } });
+      const error = await decodeArchiveConfig(source).pipe(Effect.flip, Effect.runPromise);
+      expect(error.message).toContain('Invalid configuration');
+    },
+  );
 
   it('skips transient entries that vanish between readDirectory and lstat', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'docsdown-config-transient-'));

@@ -1,50 +1,31 @@
 import { Console, Effect, Result } from 'effect';
-import * as path from 'node:path';
 
-import type { ArchiveRecorder } from './archive-run.ts';
-import type { CrawlFrontier } from './crawl-frontier.ts';
-import type { LocalizationPolicy } from './markdown.ts';
+import type { ArchiveMedia } from './archive-media.ts';
+import type { ArchiveRecorder } from './archive-run.types.ts';
+import type { FrontierPage } from './crawl-frontier.ts';
 import type { DownloadOptions } from './providers.ts';
-import type { DocumentSource, DocumentStrategy } from './website-fetch.ts';
+import type { ResumeCheckpoint } from './resume-checkpoint.ts';
+import type { SiteCrawl } from './site-crawl.ts';
+import type { DocumentStrategy } from './website-fetch.ts';
 
 import { runArchive } from './archive-run.ts';
-import { crawlPageKey, makeCrawlFrontier, pageDestination } from './crawl-frontier.ts';
+import { pageDestination } from './crawl-frontier.ts';
 import { DownloadError, parseInput } from './errors.ts';
 import { localizeDocument } from './markdown.ts';
 import { omitUndefined } from './omit-undefined.ts';
 import { packageUserAgent } from './package.ts';
-import {
-  isInScope,
-  isMediaUrl,
-  markdownSuffixUrl,
-  mediaFilePath,
-  normalizeUrl,
-  pageFilePath,
-  safeDecode,
-  scopePathFor,
-} from './paths.ts';
-import {
-  discoverHtmlLinks,
-  discoverLlmsIndexes,
-  extractHtmlLinks,
-  fetchDocument,
-  htmlRefreshTarget,
-} from './website-fetch.ts';
+import { fallbackTitle, withFrontmatter } from './page-metadata.ts';
+import { fetchPageSource } from './page-source.ts';
+import { isInScope, mediaFilePath, normalizeUrl, pageFilePath } from './paths.ts';
+import { CurrentRetryBudget } from './request-policy.ts';
+import { websiteResourceKey } from './resume-checkpoint.ts';
+import { countPendingWork, makeSiteCrawl } from './site-crawl.ts';
+import { discoverHtmlLinks, discoverLlmsIndexes, extractHtmlLinks } from './website-fetch.ts';
 
 /**
  * Accept header sent for page media: images and video first, anything else as a last resort.
  */
 const MEDIA_ACCEPT = 'image/*,video/*,*/*;q=0.1';
-
-/**
- * A page file extension at the end of a URL segment, dropped from derived titles.
- */
-const PAGE_EXTENSION_PATTERN = /\.(?:html?|md|markdown)$/i;
-
-/**
- * Runs of dashes and underscores, which become spaces in derived titles.
- */
-const WORD_SEPARATOR_PATTERN = /[-_]+/g;
 
 /**
  * The strategies a website archive always reports, even when no page used them.
@@ -56,55 +37,20 @@ const WEBSITE_STRATEGIES: ReadonlyArray<DocumentStrategy> = [
 ];
 
 /**
- * State shared by the steps of one website download.
- */
-type SiteCrawl = {
-  /**
-   * Options the download was started with.
-   */
-  readonly options: DownloadOptions;
-
-  /**
-   * Normalized URL the crawl starts from.
-   */
-  readonly startUrl: URL;
-
-  /**
-   * Path prefix every crawled page must stay within.
-   */
-  readonly scopePath: string;
-
-  /**
-   * Absolute archive directory.
-   */
-  readonly rootDirectory: string;
-
-  /**
-   * Pages waiting to be crawled.
-   */
-  readonly frontier: CrawlFrontier;
-
-  /**
-   * Where localized pages and media are written.
-   */
-  readonly localizationPolicy: LocalizationPolicy;
-
-  /**
-   * Reserves the next media order, so media keep the order in which pages referenced them.
-   */
-  readonly nextMediaOrder: () => number;
-};
-
-/**
  * Archives one documentation subtree, localizes its media, and finalizes safe ownership metadata.
  *
  * Cleanup occurs only after a failure-free, untruncated crawl. The returned Effect requires
  * filesystem and HTTP adapters, and fails with an `InvalidOptionsError` for a malformed URL or a
- * `DownloadError` when no page could be downloaded.
+ * `DownloadError` when no page could be downloaded. A site that stays rate limited produces a
+ * partial archive instead, even without any page. With `checkpoint`, it continues that download and
+ * reports the combined archive.
  */
-export const downloadSite = Effect.fn('downloadSite')(function* (options: DownloadOptions) {
+export const downloadSite = Effect.fn('downloadSite')(function* (
+  options: DownloadOptions,
+  checkpoint?: ResumeCheckpoint,
+) {
   const startUrl = yield* parseInput(() => normalizeUrl(options.url));
-  const crawl = makeSiteCrawl(options, startUrl);
+  const crawl = makeSiteCrawl(options, startUrl, checkpoint);
   return yield* runArchive(
     omitUndefined({
       provider: 'website' as const,
@@ -113,38 +59,26 @@ export const downloadSite = Effect.fn('downloadSite')(function* (options: Downlo
       scopePaths: [crawl.scopePath],
       outputDirectory: crawl.rootDirectory,
       concurrency: options.concurrency,
+      requestsPerSecond: options.requestsPerSecond,
+      maxRateLimitWait: options.maxRateLimitWait,
+      verbose: options.verbose,
+      countPending: () => countPendingWork(crawl),
+      checkpointing: crawl.checkpointing,
       maxMediaBytes: options.maxMediaBytes,
       cleanupEnabled: !options.keepStale,
       strategyKeys: WEBSITE_STRATEGIES,
       onMediaFailure: options.verbose ? reportMediaFailure : undefined,
     }),
-    (archive) => crawlSite(crawl, archive),
+    (archive) =>
+      Effect.gen(function* () {
+        if (checkpoint) {
+          yield* finishSavedPages(crawl, archive, checkpoint);
+        }
+
+        return yield* crawlSite(crawl, archive);
+      }),
   );
 });
-
-/**
- * Builds the shared crawl state for a download starting at `startUrl`.
- */
-const makeSiteCrawl = (options: DownloadOptions, startUrl: URL): SiteCrawl => {
-  const scopePath = scopePathFor(startUrl);
-  const rootDirectory = path.resolve(options.outputDirectory);
-  let mediaOrder = 0;
-  return {
-    options,
-    startUrl,
-    scopePath,
-    rootDirectory,
-    frontier: makeCrawlFrontier(startUrl, scopePath),
-    localizationPolicy: {
-      pageFile: (url) =>
-        isInScope(url, startUrl, scopePath) && !isMediaUrl(url)
-          ? pageDestination(rootDirectory, url)
-          : undefined,
-      mediaFile: (url) => mediaFilePath(rootDirectory, url),
-    },
-    nextMediaOrder: () => mediaOrder++,
-  };
-};
 
 /**
  * Reports recoverable media failures without changing the run result.
@@ -153,56 +87,103 @@ const reportMediaFailure = (failure: { readonly url: string; readonly message: s
   Console.log(`Skipped media ${failure.url}: ${failure.message}`);
 
 /**
+ * Downloads the media and looks up the navigation that pages saved by an earlier run still need,
+ * without requesting those pages again.
+ */
+const finishSavedPages = Effect.fnUntraced(function* (
+  crawl: SiteCrawl,
+  archive: ArchiveRecorder,
+  checkpoint: ResumeCheckpoint,
+) {
+  const { frontier, options } = crawl;
+  yield* Effect.forEach(
+    checkpoint.pendingMedia,
+    ({ url, order }) => archive.downloadMedia(websiteMedia(crawl, new URL(url), order)),
+    { discard: true },
+  );
+  yield* Effect.forEach(
+    frontier.pendingNavigation(),
+    ([page, url]) => lookUpNavigation(crawl, page, url),
+    { concurrency: options.concurrency, discard: true },
+  );
+  frontier.queueDiscovered();
+});
+
+/**
  * Crawls the site into `archive`: first the `llms.txt` indexes, then pages in breadth-first batches
  * where the links found in one batch feed the next.
  *
- * Fails with a `DownloadError` when no page could be downloaded.
+ * Stops early, leaving the rest pending, once the site itself is paused for too long. Fails with a
+ * `DownloadError` when no page could be downloaded for any other reason.
  */
 const crawlSite = Effect.fnUntraced(function* (crawl: SiteCrawl, archive: ArchiveRecorder) {
-  const { options, frontier, startUrl } = crawl;
-  if (!options.singlePage) {
-    yield* archiveLlmsIndexes(crawl, archive);
+  const { frontier, startUrl, progress } = crawl;
+  if (progress.needsDiscovery) {
+    progress.isPaused = yield* archiveLlmsIndexes(crawl, archive).pipe(
+      Effect.as(false),
+      Effect.catchTag('OriginDeferredError', () => Effect.succeed(true)),
+    );
+    progress.needsDiscovery = progress.isPaused;
   }
 
-  let hasSuccessfulPage = false;
-  let nextPageOrder = 0;
-  while (frontier.hasPending()) {
-    const batch = frontier.takeBatch(options.concurrency, options.maxPages);
-    if (batch.length === 0) {
+  while (!progress.isPaused && frontier.hasPending()) {
+    const dispatched = yield* crawlBatch(crawl, archive);
+    if (dispatched === 0) {
       break;
     }
-
-    const results = yield* Effect.forEach(
-      batch.map((url) => ({ url, order: nextPageOrder++ })),
-      ({ url, order }) =>
-        Effect.result(processPage(crawl, archive, url, order)).pipe(
-          Effect.map((result) => ({ url, result })),
-        ),
-      { concurrency: options.concurrency },
-    );
-    for (const { url, result } of results) {
-      if (Result.isFailure(result)) {
-        const message = result.failure.message;
-        yield* archive.recordFailure({ url: url.href, message });
-        yield* Console.log(`Failed ${url.href}: ${message}`);
-        continue;
-      }
-
-      hasSuccessfulPage = true;
-      for (const link of result.success) {
-        frontier.enqueue(link);
-      }
-    }
   }
 
-  if (!hasSuccessfulPage) {
+  if (!progress.hasSuccessfulPage && countPendingWork(crawl) === 0) {
     return yield* new DownloadError({
       url: startUrl.href,
       message: `No pages could be downloaded from ${startUrl.href}`,
     });
   }
 
-  return { truncated: frontier.hasPending() };
+  return { truncated: !progress.isPaused && frontier.hasPending() };
+});
+
+/**
+ * Crawls the next batch of pages and queues the links it found. Pages of a paused origin stay
+ * pending. Returns how many pages were dispatched, which is 0 once `--max-pages` is reached.
+ */
+const crawlBatch = Effect.fnUntraced(function* (crawl: SiteCrawl, archive: ArchiveRecorder) {
+  const { options, frontier, startUrl, progress } = crawl;
+  const batch = frontier.takeBatch(options.concurrency);
+  const results = yield* Effect.forEach(
+    batch,
+    (page) =>
+      Effect.result(processPage(crawl, archive, page)).pipe(
+        Effect.map((result) => ({ page, result })),
+      ),
+    { concurrency: options.concurrency },
+  );
+  for (const { page, result } of results) {
+    if (Result.isSuccess(result)) {
+      progress.hasSuccessfulPage = true;
+    } else if (result.failure._tag === 'OriginDeferredError') {
+      progress.isPaused ||= result.failure.origin === startUrl.origin;
+    } else {
+      yield* recordPageFailure(crawl, archive, page, result.failure.message);
+    }
+  }
+
+  frontier.queueDiscovered();
+  return batch.length;
+});
+
+/**
+ * Records a page that could not be archived and finishes it.
+ */
+const recordPageFailure = Effect.fnUntraced(function* (
+  crawl: SiteCrawl,
+  archive: ArchiveRecorder,
+  page: FrontierPage,
+  message: string,
+) {
+  yield* archive.recordFailure({ url: page.url.href, message });
+  crawl.frontier.settle(page, []);
+  yield* Console.log(`Failed ${page.url.href}: ${message}`);
 });
 
 /**
@@ -223,7 +204,7 @@ const archiveLlmsIndexes = Effect.fnUntraced(function* (
     yield* archive.writeIndex({
       url: index.url.href,
       order,
-      dedupeKey: `website-index:${index.url.href}`,
+      dedupeKey: websiteResourceKey.index(index.url.href),
       destination: pageFilePath(crawl.rootDirectory, index.url),
       content: index.body,
     });
@@ -264,28 +245,30 @@ const indexLinkSkipReason = (crawl: SiteCrawl, link: URL): string | undefined =>
  * Fetches, localizes, and archives one page together with its media.
  *
  * A page whose request was redirected to another in-scope page is archived as that target, so every
- * URL that redirects to the same document yields one archive page. Returns every link found on the
- * page, including HTML navigation when the content came from Markdown, or no links for a
+ * URL that redirects to the same document yields one archive page. The frontier receives every link
+ * found on the page, including HTML navigation when the content came from Markdown, except for a
  * single-page download or a redirect to a page that is already archived.
  */
 const processPage = Effect.fnUntraced(function* (
   crawl: SiteCrawl,
   archive: ArchiveRecorder,
-  requestedUrl: URL,
-  order: number,
+  page: FrontierPage,
 ) {
-  const { options } = crawl;
+  const { options, frontier } = crawl;
+  const { url: requestedUrl, order } = page;
   if (options.verbose) {
     yield* Console.log(`Fetching ${requestedUrl.href}`);
   }
 
-  const { source, sourceUrl, redirectTarget } = yield* fetchPageSource(crawl, requestedUrl);
+  const { source, sourceUrl, redirectTarget } = yield* fetchPageSource(crawl, requestedUrl).pipe(
+    Effect.provideService(CurrentRetryBudget, { used: 0 }),
+  );
   const url =
     redirectTarget && isInScope(redirectTarget, crawl.startUrl, crawl.scopePath)
       ? redirectTarget
       : requestedUrl;
   if (url !== requestedUrl) {
-    crawl.frontier.exclude(url);
+    frontier.exclude(url);
   }
 
   const isHtml = source.strategy === 'html-conversion';
@@ -302,12 +285,16 @@ const processPage = Effect.fnUntraced(function* (
   yield* archivePageMedia(crawl, archive, localized.media);
 
   const title = localized.title ?? fallbackTitle(url);
+  const htmlLinks = isHtml ? extractHtmlLinks(source.body, sourceUrl) : [];
+  const links = options.singlePage ? [] : [...htmlLinks, ...localized.links];
+  const needsNavigation = !options.singlePage && !isHtml;
+  const navigationUrl = redirectTarget ?? requestedUrl;
   const written = yield* archive.writePage({
     url: url.href,
     title,
     strategy: source.strategy,
     order,
-    dedupeKey: `website-page:${crawlPageKey(url)}`,
+    dedupeKey: websiteResourceKey.page(url),
     destination: pageFile,
     content: withFrontmatter(localized.markdown, {
       source: url,
@@ -315,83 +302,52 @@ const processPage = Effect.fnUntraced(function* (
       contentType: source.contentType,
       strategy: source.strategy,
     }),
+    onSaved: () => {
+      frontier.settle(page, links);
+      if (needsNavigation) {
+        frontier.awaitNavigation(page, navigationUrl);
+      }
+    },
   });
   if (!written) {
+    frontier.settle(page, []);
     yield* Console.log(`Skipped ${requestedUrl.href}: redirects to archived ${url.href}`);
-    return [];
+    return;
   }
 
   if (!options.verbose) {
     yield* Console.log(`Downloaded ${url.href}`);
   }
 
-  if (options.singlePage) {
-    return [];
+  if (needsNavigation) {
+    yield* lookUpNavigation(crawl, page, navigationUrl);
   }
-
-  const navigationLinks = isHtml
-    ? extractHtmlLinks(source.body, sourceUrl)
-    : yield* discoverHtmlLinks(redirectTarget ?? requestedUrl);
-  return [...navigationLinks, ...localized.links];
 });
 
 /**
- * Fetches a page, following an in-scope HTML meta refresh to the document it points at.
- *
- * Returns the source together with the URL its relative links must be resolved against, and the
- * page an HTTP redirect of the original request led to, if any. A meta refresh keeps the requested
- * page as the archive page.
+ * Finds the navigation links of a saved Markdown page. While its origin is paused the lookup stays
+ * pending, so the saved page is never fetched again for it.
  */
-const fetchPageSource = Effect.fnUntraced(function* (crawl: SiteCrawl, url: URL) {
-  const source = yield* fetchDocument(url);
-  const redirectTarget = redirectedPage(url, source);
-  const sourceUrl = linkBase(url, source);
-  if (source.strategy !== 'html-conversion') {
-    return { source, sourceUrl, redirectTarget };
-  }
+const lookUpNavigation = (crawl: SiteCrawl, page: FrontierPage, url: URL) =>
+  discoverHtmlLinks(url).pipe(
+    Effect.map((links) => crawl.frontier.settleNavigation(page, links)),
+    Effect.catchTag('OriginDeferredError', () => Effect.void),
+  );
 
-  const refreshTarget = htmlRefreshTarget(source.body, sourceUrl);
-  if (
-    !refreshTarget ||
-    refreshTarget.href === sourceUrl.href ||
-    !isInScope(refreshTarget, crawl.startUrl, crawl.scopePath)
-  ) {
-    return { source, sourceUrl, redirectTarget };
-  }
-
-  const refreshed = yield* fetchDocument(refreshTarget);
-  return {
-    source: refreshed,
-    sourceUrl: linkBase(refreshTarget, refreshed),
-    redirectTarget,
-  };
+/**
+ * Describes one media request of a website archive.
+ */
+const websiteMedia = (crawl: SiteCrawl, url: URL, order: number): ArchiveMedia => ({
+  url: url.href,
+  order,
+  dedupeKey: websiteResourceKey.media(url.href),
+  destination: mediaFilePath(crawl.rootDirectory, url),
+  headers: { accept: MEDIA_ACCEPT, 'user-agent': packageUserAgent },
 });
 
 /**
- * Returns the URL relative links in `source` resolve against: the URL that served it after a
- * redirect, otherwise the page URL itself.
- */
-const linkBase = (url: URL, source: DocumentSource): URL =>
-  redirectedPage(url, source) ? source.url : url;
-
-/**
- * Returns the page an HTTP redirect led to when `source` was served from a URL other than the one
- * probed for `url`, or `undefined` when it was not redirected.
- *
- * A `.md` probe that was redirected maps back to the page it represents by dropping the suffix.
- */
-const redirectedPage = (url: URL, source: DocumentSource): URL | undefined => {
-  const probe = source.strategy === 'markdown-suffix' ? markdownSuffixUrl(url) : new URL(url);
-  probe.hash = '';
-  if (source.url.href === probe.href) {
-    return undefined;
-  }
-
-  return source.strategy === 'markdown-suffix' ? new URL(crawlPageKey(source.url)) : source.url;
-};
-
-/**
- * Downloads the media one page references.
+ * Queues the media one page references. Downloads continue in the background, so a page never waits
+ * for a paused media host.
  */
 const archivePageMedia = (
   crawl: SiteCrawl,
@@ -402,56 +358,7 @@ const archivePageMedia = (
   const dispatches = media.map((mediaUrl) => ({ mediaUrl, mediaOrder: crawl.nextMediaOrder() }));
   return Effect.forEach(
     dispatches,
-    ({ mediaUrl, mediaOrder }) =>
-      archive.downloadMedia({
-        url: mediaUrl.href,
-        order: mediaOrder,
-        dedupeKey: `website-media:${mediaUrl.href}`,
-        destination: mediaFilePath(crawl.rootDirectory, mediaUrl),
-        headers: { accept: MEDIA_ACCEPT, 'user-agent': packageUserAgent },
-      }),
+    ({ mediaUrl, mediaOrder }) => archive.downloadMedia(websiteMedia(crawl, mediaUrl, mediaOrder)),
     { concurrency: crawl.options.concurrency },
-  );
-};
-
-/**
- * Serializes frontmatter scalar values using JSON's YAML-compatible string escaping.
- */
-const yamlString = (value: string): string => JSON.stringify(value);
-
-/**
- * Prepends source provenance to normalized Markdown without changing its leading content.
- */
-const withFrontmatter = (
-  markdown: string,
-  options: {
-    readonly source: URL;
-    readonly title: string;
-    readonly contentType: string;
-    readonly strategy: DocumentStrategy;
-  },
-): string => {
-  const fields = [
-    '---',
-    `source: ${yamlString(options.source.href)}`,
-    `title: ${yamlString(options.title)}`,
-    `downloaded_at: ${yamlString(new Date().toISOString())}`,
-    `content_type: ${yamlString(options.contentType || 'unknown')}`,
-    `download_strategy: ${yamlString(options.strategy)}`,
-    '---',
-    '',
-  ];
-  return `${fields.join('\n')}${markdown.trimStart()}`;
-};
-
-/**
- * Derives a readable title from the final URL segment when source content provides none.
- */
-const fallbackTitle = (url: URL): string => {
-  const lastSegment = url.pathname.split('/').findLast(Boolean);
-  const value = lastSegment ? safeDecode(lastSegment) : url.hostname;
-  return (
-    value.replace(PAGE_EXTENSION_PATTERN, '').replaceAll(WORD_SEPARATOR_PATTERN, ' ').trim() ||
-    url.href
   );
 };
