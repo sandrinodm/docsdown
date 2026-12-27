@@ -178,6 +178,8 @@ const claimResource = (
   requestedOrder: number | undefined,
 ) =>
   Effect.gen(function* () {
+    // Reserved before the asynchronous validation, so request order decides ties, not disk timing.
+    const sequence = state.counts.resourceSequence++;
     const destination = yield* state.outputBoundary
       .resolveFile(candidate)
       .pipe(Effect.mapError(archiveRunError('validate destination')));
@@ -189,7 +191,6 @@ const claimResource = (
 
     state.claimedResources.add(dedupeKey);
 
-    const sequence = state.counts.resourceSequence++;
     return { destination, sequence, order: requestedOrder ?? sequence } satisfies ResourceClaim;
   });
 

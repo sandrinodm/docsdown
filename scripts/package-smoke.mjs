@@ -154,6 +154,7 @@ assert.ok(help.stdout.includes('docsdown'), 'The help names the command');
 assert.ok(help.stdout.includes('update'), 'The help lists the update subcommand');
 assert.ok(help.stdout.includes('resume'), 'The help lists the resume subcommand');
 assert.ok(help.stdout.includes('list'), 'The help lists the list subcommand');
+assert.match(help.stdout, /--concurrency.*default: 2/u, 'The help shows option defaults');
 
 /**
  * A documentation site on the loopback interface that serves one Markdown page, so the archive run
