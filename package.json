@@ -1,6 +1,6 @@
 {
   "name": "docsdown",
-  "version": "0.5.3",
+  "version": "0.6.0",
   "description": "Download documentation websites and GitHub repositories as searchable local Markdown, including media.",
   "keywords": [
     "cli",
