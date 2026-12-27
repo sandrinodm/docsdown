@@ -1,3 +1,4 @@
+import type { Duration } from 'effect';
 import type { HttpClientError } from 'effect/http/HttpClientError';
 
 import { Clock, Effect, Fiber, Layer } from 'effect';
@@ -68,20 +69,25 @@ export const simulatedTransport = (handler: TransportHandler) => {
       return HttpClientResponse.fromWeb(request, response);
     }),
   );
+  /**
+   * Resilient client on top of the simulated server, without random jitter. Each layer schedules
+   * its requests like a separate process.
+   */
+  const clientLayer = (
+    options: OriginSchedulerOptions = {},
+    policy: HttpResiliencePolicy = defaultHttpResiliencePolicy,
+  ) =>
+    resilientHttpClientLayer(policy, { jitter: Effect.succeed(0), ...options }).pipe(
+      Layer.provide(Layer.succeed(HttpClient.HttpClient, client)),
+    );
   return {
     requests,
+    clientLayer,
 
     /**
-     * Resilient client on top of the simulated server and a test clock, without random jitter.
+     * The same client together with the test clock it runs on.
      */
-    layer: (
-      options: OriginSchedulerOptions = {},
-      policy: HttpResiliencePolicy = defaultHttpResiliencePolicy,
-    ) =>
-      resilientHttpClientLayer(policy, { jitter: Effect.succeed(0), ...options }).pipe(
-        Layer.provide(Layer.succeed(HttpClient.HttpClient, client)),
-        Layer.provideMerge(TestClock.layer()),
-      ),
+    layer: () => clientLayer().pipe(Layer.provideMerge(TestClock.layer())),
   };
 };
 
@@ -111,14 +117,22 @@ const settleIo = Effect.promise(
 );
 
 /**
- * Advances the test clock second by second until `fiber` finishes, letting real I/O such as body
- * reads and file writes settle in between. Fails when the work takes more than `limitSeconds`.
+ * Most clock steps before work counts as stuck.
  */
-export const runToCompletion = <A, E>(fiber: Fiber.Fiber<A, E>, limitSeconds = 3600) =>
+const MAX_STEPS = 5000;
+
+/**
+ * Advances the test clock step by step until `fiber` finishes, letting real I/O such as body reads
+ * and file writes settle in between.
+ */
+export const runToCompletion = <A, E>(
+  fiber: Fiber.Fiber<A, E>,
+  step: Duration.Input = '1 second',
+) =>
   Effect.gen(function* () {
-    for (let elapsed = 0; elapsed < limitSeconds && !fiber.pollUnsafe(); elapsed += 1) {
+    for (let steps = 0; steps < MAX_STEPS && !fiber.pollUnsafe(); steps += 1) {
       yield* settleIo;
-      yield* TestClock.adjust('1 second');
+      yield* TestClock.adjust(step);
     }
 
     return yield* fiber.pollUnsafe() ? Fiber.join(fiber) : Effect.die('The work never finished');

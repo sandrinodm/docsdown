@@ -35,18 +35,19 @@ export type OriginStore = {
 };
 
 /**
- * Keeps origin state inside this process. `now` returns the current time in epoch milliseconds.
+ * Keeps origin state inside this process, in `records`. `now` returns the current time in epoch
+ * milliseconds.
  */
-export const makeMemoryOriginStore = (now: Effect.Effect<number>): OriginStore => {
-  const records = new Map<string, OriginRecord>();
-  return {
-    recheckMs: MAX_RECHECK_MS,
-    busyRecheckMs: MAX_RECHECK_MS,
-    modify: (origin, update) =>
-      Effect.map(now, (time) => {
-        const [result, record] = update(records.get(origin) ?? makeOriginRecord(), time);
-        records.set(origin, record);
-        return result;
-      }),
-  };
-};
+export const makeMemoryOriginStore = (
+  now: Effect.Effect<number>,
+  records = new Map<string, OriginRecord>(),
+): OriginStore => ({
+  recheckMs: MAX_RECHECK_MS,
+  busyRecheckMs: MAX_RECHECK_MS,
+  modify: (origin, update) =>
+    Effect.map(now, (time) => {
+      const [result, record] = update(records.get(origin) ?? makeOriginRecord(), time);
+      records.set(origin, record);
+      return result;
+    }),
+});

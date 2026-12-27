@@ -126,9 +126,10 @@ const options = {
   cwd: consumer,
 
   /**
-   * An unauthenticated run: a token from the CI environment must not reach the CLI.
+   * An unauthenticated run: a token from the CI environment must not reach the CLI. Rate-limit
+   * state stays inside the consumer project.
    */
-  env: { ...process.env, GITHUB_TOKEN: '' },
+  env: { ...process.env, XDG_CACHE_HOME: join(consumer, 'cache'), GITHUB_TOKEN: '' },
 
   /**
    * Fail instead of hanging on a stuck process.

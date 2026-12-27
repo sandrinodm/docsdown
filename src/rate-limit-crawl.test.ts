@@ -99,8 +99,10 @@ afterEach(async () => {
 describe('rate-limited website crawl', () => {
   it('pauses for optional probes, navigation and media, then finishes with every page', async () => {
     const throttled = new Set(['/llms.txt', '/docs', '/logo.png']);
-    const { summary, requests, manifest } = await crawl(({ path: url, accept }) => {
+    const pauses: Array<number> = [];
+    const { summary, requests, manifest } = await crawl(({ path: url, accept }, index) => {
       if (throttled.delete(url)) {
+        pauses.push(index);
         return tooManyRequests('10');
       }
 
@@ -127,9 +129,11 @@ describe('rate-limited website crawl', () => {
       rateLimit: { throttledResponses: 3, pending: 0, earliestRetryAt: null, resumable: false },
     });
     // Each pause stops the whole origin: nothing starts in the ten seconds after a 429.
-    const starts = requests.map(({ at }) => at);
-    const pauses = starts.slice(1).filter((at, index) => at - Number(starts[index]) >= 10);
-    expect(pauses).toHaveLength(3);
+    const waits = pauses.map(
+      (index) => Number(requests[index + 1]?.at) - Number(requests[index]?.at),
+    );
+    expect(waits).toHaveLength(3);
+    expect(Math.min(...waits)).toBeGreaterThanOrEqual(10);
   });
 
   it('keeps saved pages and leaves the rest pending when the site stays throttled', async () => {

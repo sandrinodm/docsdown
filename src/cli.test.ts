@@ -5,13 +5,18 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
-import { afterEach, describe, expect, it } from 'vite-plus/test';
+import { afterAll, afterEach, describe, expect, it } from 'vite-plus/test';
 
 import { JsonObject, readJson } from './json.fixture.ts';
 
 const execute = promisify(execFile);
 const temporaryDirectories: Array<string> = [];
 const cliPath = path.join(import.meta.dirname, 'cli.ts');
+
+/**
+ * Shared rate-limit state of these tests, kept out of the user's cache.
+ */
+const cacheDirectory = path.join(tmpdir(), `docsdown-cli-cache-${process.pid}`);
 
 const ListOutputSchema = Schema.fromJsonString(
   Schema.Struct({
@@ -37,14 +42,20 @@ const ListOutputSchema = Schema.fromJsonString(
 const runCli = (...args: Array<string>) =>
   execute(process.execPath, [cliPath, ...args], {
     cwd: path.resolve(import.meta.dirname, '..'),
-    env: { ...process.env, GITHUB_TOKEN: '' },
+    env: { ...process.env, XDG_CACHE_HOME: cacheDirectory, GITHUB_TOKEN: '' },
     timeout: 15_000,
   });
 
 const runCliIsolated = (cwd: string, home: string, ...args: Array<string>) =>
   execute(process.execPath, [cliPath, ...args], {
     cwd,
-    env: { ...process.env, HOME: home, USERPROFILE: home, GITHUB_TOKEN: '' },
+    env: {
+      ...process.env,
+      HOME: home,
+      USERPROFILE: home,
+      XDG_CACHE_HOME: cacheDirectory,
+      GITHUB_TOKEN: '',
+    },
     timeout: 15_000,
   });
 
@@ -101,6 +112,8 @@ afterEach(async () => {
       .map((directory) => rm(directory, { recursive: true, force: true })),
   );
 });
+
+afterAll(() => rm(cacheDirectory, { recursive: true, force: true }));
 
 describe('CLI migration compatibility', () => {
   it(
@@ -175,6 +188,69 @@ describe('CLI migration compatibility', () => {
         });
       } finally {
         await server.close();
+      }
+    },
+  );
+
+  it(
+    'paces separate processes together and shares their rate limit',
+    { timeout: 20_000 },
+    async () => {
+      const starts: Array<number> = [];
+      let isThrottled = false;
+      const server = createServer((_request, response) => {
+        starts.push(performance.now());
+        if (starts.length === 3) {
+          isThrottled = true;
+          response.writeHead(429, { 'retry-after': '3600' }).end('slow down');
+          return;
+        }
+
+        response.writeHead(404).end('missing');
+      });
+      await new Promise<void>((resolve) => {
+        server.listen(0, '127.0.0.1', resolve);
+      });
+      const address = server.address();
+      if (!address || typeof address === 'string') {
+        throw new Error('Missing CLI fixture address');
+      }
+
+      const root = await mkdtemp(path.join(tmpdir(), 'docsdown-cli-shared-'));
+      temporaryDirectories.push(root);
+      try {
+        const results = await Promise.allSettled(
+          ['first', 'second'].map((name) =>
+            runCli(
+              `http://127.0.0.1:${address.port}/docs`,
+              '--output',
+              path.join(root, name),
+              '--requests-per-second',
+              '2',
+            ),
+          ),
+        );
+        expect(isThrottled).toBe(true);
+        // Neither process sends anything after the third request was throttled.
+        expect(starts).toHaveLength(3);
+        // Starts are 500 ms apart; arrival times may deviate a little.
+        const gaps = starts.slice(1).map((start, index) => start - Number(starts[index]));
+        expect(Math.min(...gaps)).toBeGreaterThan(350);
+        for (const result of results) {
+          expect(result).toMatchObject({ status: 'rejected', reason: { code: 1 } });
+        }
+
+        const manifests = await Promise.all(
+          ['first', 'second'].map((name) =>
+            readJson(JsonObject, path.join(root, name, 'manifest.json')),
+          ),
+        );
+        for (const manifest of manifests) {
+          expect(manifest).toMatchObject({ status: 'partial', failures: [] });
+        }
+      } finally {
+        server.closeAllConnections();
+        server.close();
       }
     },
   );

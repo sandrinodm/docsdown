@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 import { NodeHttpClient, NodeRuntime, NodeServices } from '@effect/platform-node';
-import { Config, Console, Data, Effect, Layer, Option, Redacted } from 'effect';
+import { Config, Console, Data, Effect, FileSystem, Layer, Option, Redacted } from 'effect';
 import { Argument, CliError, Command, Flag } from 'effect/cli';
+import { homedir } from 'node:os';
 
 import type { DownloadSummary } from './providers.ts';
 import type { UpdateDocumentationSummary } from './update.ts';
@@ -15,12 +16,13 @@ import {
   resolveUpdateDestination,
 } from './destination.ts';
 import { InvalidOptionsError } from './errors.ts';
-import { resilientHttpClientLayer } from './http.ts';
+import { defaultHttpResiliencePolicy, resilientHttpClientLayer } from './http.ts';
 import { encodeArchiveListJson, formatArchiveList, listDocumentationArchives } from './list.ts';
 import { omitUndefined } from './omit-undefined.ts';
 import { packageVersion } from './package.ts';
 import { describeDeferral } from './rate-limit-report.ts';
 import { DEFAULT_MAX_RATE_LIMIT_WAIT_SECONDS } from './request-policy.ts';
+import { makeSharedOriginStore, originStateDirectory } from './shared-origin-store.ts';
 import { downloadAndConfigure, updateDocumentationArchives } from './update.ts';
 
 /**
@@ -444,12 +446,26 @@ const listCommand = Command.make(
 export const cli = downloadCommand.pipe(Command.withSubcommands([updateCommand, listCommand]));
 
 /**
- * Production adapters for filesystem, terminal, and Fetch-based HTTP with per-request timeouts and
- * transient retries.
+ * Fetch-based HTTP with per-request timeouts, retries, and rate limits shared with other docsdown
+ * processes of this user.
  */
-const MainLayer = Layer.mergeAll(
-  NodeServices.layer,
-  resilientHttpClientLayer().pipe(Layer.provide(NodeHttpClient.layerFetch)),
-);
+const HttpLayer = Layer.unwrap(
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const directory = originStateDirectory({
+      platform: process.platform,
+      homeDirectory: homedir(),
+      variables: process.env,
+    });
+    return resilientHttpClientLayer(defaultHttpResiliencePolicy, {
+      makeStore: (now) => makeSharedOriginStore({ fileSystem, directory, now }),
+    });
+  }),
+).pipe(Layer.provide([NodeHttpClient.layerFetch, NodeServices.layer]));
+
+/**
+ * Production adapters for filesystem, terminal, and HTTP.
+ */
+const MainLayer = Layer.mergeAll(NodeServices.layer, HttpLayer);
 
 Command.run(cli, { version: packageVersion }).pipe(Effect.provide(MainLayer), NodeRuntime.runMain);

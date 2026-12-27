@@ -30,9 +30,10 @@ const NANOS_PER_MS = 1_000_000;
  */
 export type OriginSchedulerOptions = {
   /**
-   * Where origin state lives; defaults to this process's memory.
+   * Creates the place origin state lives in from a clock that returns epoch milliseconds; defaults
+   * to this process's memory.
    */
-  readonly store?: OriginStore;
+  readonly makeStore?: (now: Effect.Effect<number>) => OriginStore;
 
   /**
    * Random number from 0 to 1 that spreads fallback waits; defaults to Effect's random service.
@@ -497,7 +498,7 @@ export const makeOriginScheduler = Effect.fnUntraced(function* (
 ) {
   const { now } = yield* makeMonotonicClock;
   const context: SchedulerContext = {
-    store: options.store ?? makeMemoryOriginStore(now),
+    store: (options.makeStore ?? makeMemoryOriginStore)(now),
     jitter: options.jitter ?? Random.next,
     leaseDurationMs: options.leaseDurationMs ?? LEASE_DURATION_MS,
     crawlerId: randomUUID(),
