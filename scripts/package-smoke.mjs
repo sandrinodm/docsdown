@@ -152,6 +152,7 @@ assert.ok(
 const help = await runBin(['--help']);
 assert.ok(help.stdout.includes('docsdown'), 'The help names the command');
 assert.ok(help.stdout.includes('update'), 'The help lists the update subcommand');
+assert.ok(help.stdout.includes('resume'), 'The help lists the resume subcommand');
 assert.ok(help.stdout.includes('list'), 'The help lists the list subcommand');
 
 /**

@@ -188,6 +188,25 @@ export const makeOriginRecord = (): OriginRecord => ({
 });
 
 /**
+ * Applies a cooldown remembered from an earlier run when it outlasts what the record knows, such as
+ * after the shared state was lost. An expired or missing deadline changes nothing.
+ */
+export const withKnownCooldown = (
+  record: OriginRecord,
+  until: number | undefined,
+  now: number,
+): OriginRecord =>
+  until === undefined || until <= Math.max(now, record.cooldownUntil)
+    ? record
+    : {
+        ...record,
+        cooldownUntil: until,
+        cause: { status: 429, hint: 'retry-after' },
+        recovering: true,
+        limit: 1,
+      };
+
+/**
  * One request asking to start.
  */
 export type AdmissionRequest = {

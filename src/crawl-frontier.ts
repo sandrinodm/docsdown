@@ -21,6 +21,41 @@ export type FrontierPage = {
 };
 
 /**
+ * Everything needed to continue a crawl later, taken at one consistent moment.
+ */
+export type FrontierSnapshot = {
+  /**
+   * Pages that are queued, in flight or deferred.
+   */
+  readonly pending: ReadonlyArray<FrontierPage>;
+
+  /**
+   * HTML navigation lookups still owed to saved pages, with the order of the saved page.
+   */
+  readonly navigation: ReadonlyArray<FrontierPage>;
+
+  /**
+   * Links of saved pages that were not queued yet.
+   */
+  readonly discovered: ReadonlyArray<string>;
+
+  /**
+   * Deduplication keys of every page admitted or excluded so far.
+   */
+  readonly seen: ReadonlyArray<string>;
+
+  /**
+   * Finished pages that count toward the page limit.
+   */
+  readonly dispatched: number;
+
+  /**
+   * Order of the next page to be discovered.
+   */
+  readonly nextOrder: number;
+};
+
+/**
  * Breadth-first crawl queue that admits each page once, whichever alias it is reached through.
  */
 export type CrawlFrontier = {
@@ -52,19 +87,35 @@ export type CrawlFrontier = {
   readonly takeBatch: (size: number) => Array<FrontierPage>;
 
   /**
-   * Marks a dispatched page as finished, successfully or not.
+   * Marks a dispatched page as finished, successfully or not, and holds the links it contained
+   * until {@link CrawlFrontier.queueDiscovered}.
    */
-  readonly settle: (page: FrontierPage) => void;
+  readonly settle: (page: FrontierPage, links: ReadonlyArray<URL>) => void;
 
   /**
-   * Records that a saved page still needs its HTML navigation looked up.
+   * Records that a saved page still needs its HTML navigation looked up at `url`.
    */
-  readonly awaitNavigation: (url: URL) => void;
+  readonly awaitNavigation: (page: FrontierPage, url: URL) => void;
 
   /**
-   * Records that a saved page's navigation was looked up.
+   * Returns the saved pages whose navigation is still unknown, each with the URL to look it up at.
    */
-  readonly settleNavigation: (url: URL) => void;
+  readonly pendingNavigation: () => ReadonlyArray<readonly [FrontierPage, URL]>;
+
+  /**
+   * Records the links found by a navigation lookup, ahead of the page's own links.
+   */
+  readonly settleNavigation: (page: FrontierPage, links: ReadonlyArray<URL>) => void;
+
+  /**
+   * Queues the links of finished pages in page order, so concurrent pages cannot change the order.
+   */
+  readonly queueDiscovered: () => void;
+
+  /**
+   * Describes the crawl so {@link makeCrawlFrontier} can continue it later.
+   */
+  readonly snapshot: () => FrontierSnapshot;
 };
 
 /**
@@ -111,19 +162,75 @@ export type CrawlFrontierOptions = {
    * Most pages to dispatch, or `undefined` for the whole scope.
    */
   readonly maxPages: number | undefined;
+
+  /**
+   * Earlier crawl to continue, or `undefined` to start with the start URL.
+   */
+  readonly resumeFrom?: FrontierSnapshot | undefined;
 };
 
 /**
- * Starts a crawl frontier holding only the start URL.
+ * Describes a crawl that has not started yet.
+ */
+const initialSnapshot = (startUrl: URL): FrontierSnapshot => ({
+  pending: [{ url: startUrl, order: 0 }],
+  navigation: [],
+  discovered: [],
+  seen: [crawlPageKey(startUrl)],
+  dispatched: 0,
+  nextOrder: 1,
+});
+
+/**
+ * Orders pages by discovery.
+ */
+const byOrder = (left: FrontierPage, right: FrontierPage): number => left.order - right.order;
+
+/**
+ * Starts a crawl frontier holding only the start URL, or continues an earlier crawl.
  */
 export const makeCrawlFrontier = (options: CrawlFrontierOptions): CrawlFrontier => {
   const { startUrl, scopePath, maxPages = Number.POSITIVE_INFINITY } = options;
-  const pending: Array<FrontierPage> = [{ url: startUrl, order: 0 }];
+  const start = options.resumeFrom ?? initialSnapshot(startUrl);
+  const pending = start.pending.toSorted(byOrder);
   const unsettled = new Set<FrontierPage>();
-  const navigation = new Set<string>();
-  const seen = new Set([crawlPageKey(startUrl)]);
-  let dispatched = 0;
-  let nextOrder = 1;
+  const navigation = new Map(start.navigation.map((page) => [page, page.url]));
+  const discovered = new Map<FrontierPage, ReadonlyArray<URL>>();
+  const seen = new Set(start.seen);
+  let { dispatched, nextOrder } = start;
+
+  /**
+   * Links held back until the current batch is finished, in page order.
+   */
+  const discoveredLinks = (): Array<URL> =>
+    [...discovered]
+      .toSorted(([left], [right]) => byOrder(left, right))
+      .flatMap(([, links]) => links);
+
+  /**
+   * Admits one link unless it is out of scope, not a page, or already seen.
+   */
+  const enqueue = (link: URL): void => {
+    const url = new URL(link);
+    url.hash = '';
+
+    const key = crawlPageKey(url);
+    if (
+      !isInScope(url, startUrl, scopePath) ||
+      isMediaUrl(url) ||
+      IGNORED_CRAWL_PATH_PATTERN.test(url.pathname) ||
+      seen.has(key)
+    ) {
+      return;
+    }
+
+    seen.add(key);
+    pending.push({ url, order: nextOrder++ });
+  };
+
+  for (const link of start.discovered) {
+    enqueue(new URL(link));
+  }
 
   return {
     hasPending: () => pending.length > 0,
@@ -132,23 +239,7 @@ export const makeCrawlFrontier = (options: CrawlFrontierOptions): CrawlFrontier 
     exclude: (url) => {
       seen.add(crawlPageKey(url));
     },
-    enqueue: (link) => {
-      const url = new URL(link);
-      url.hash = '';
-
-      const key = crawlPageKey(url);
-      if (
-        !isInScope(url, startUrl, scopePath) ||
-        isMediaUrl(url) ||
-        IGNORED_CRAWL_PATH_PATTERN.test(url.pathname) ||
-        seen.has(key)
-      ) {
-        return;
-      }
-
-      seen.add(key);
-      pending.push({ url, order: nextOrder++ });
-    },
+    enqueue,
     takeBatch: (size) => {
       const batch = pending.splice(0, Math.min(size, maxPages - dispatched));
       dispatched += batch.length;
@@ -158,14 +249,32 @@ export const makeCrawlFrontier = (options: CrawlFrontierOptions): CrawlFrontier 
 
       return batch;
     },
-    settle: (page) => {
+    settle: (page, links) => {
       unsettled.delete(page);
+      discovered.set(page, links);
     },
-    awaitNavigation: (url) => {
-      navigation.add(url.href);
+    awaitNavigation: (page, url) => {
+      navigation.set(page, url);
     },
-    settleNavigation: (url) => {
-      navigation.delete(url.href);
+    pendingNavigation: () => [...navigation],
+    settleNavigation: (page, links) => {
+      navigation.delete(page);
+      discovered.set(page, [...links, ...(discovered.get(page) ?? [])]);
     },
+    queueDiscovered: () => {
+      const links = discoveredLinks();
+      discovered.clear();
+      for (const link of links) {
+        enqueue(link);
+      }
+    },
+    snapshot: () => ({
+      pending: [...unsettled, ...pending].toSorted(byOrder),
+      navigation: [...navigation].map(([{ order }, url]) => ({ url, order })),
+      discovered: discoveredLinks().map(({ href }) => href),
+      seen: [...seen],
+      dispatched: dispatched - unsettled.size,
+      nextOrder,
+    }),
   };
 };

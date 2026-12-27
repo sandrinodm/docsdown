@@ -1,31 +1,38 @@
-import { Effect, FiberSet, Semaphore } from 'effect';
+import { Cause, Console, Effect, FiberSet, Semaphore } from 'effect';
 import * as path from 'node:path';
 
 import type { ArchiveMedia } from './archive-media.ts';
 import type {
   ArchiveAcquisition,
-  ArchiveFailure,
   ArchiveRecorder,
   ArchiveRunOptions,
   ArchiveRunSummary,
 } from './archive-run.types.ts';
+import type { ArchiveState, ResourceRank } from './archive-state.ts';
+import type { CheckpointWriter } from './checkpoint-writer.ts';
 import type { ArchiveFile } from './manifest.ts';
-import type { OutputBoundary } from './output-boundary.ts';
-import type { RequestActivity } from './request-policy.ts';
+import type { RequestLimits } from './request-policy.ts';
 
 import { fetchMedia } from './archive-media.ts';
 import { ArchiveRunError } from './archive-run.types.ts';
+import {
+  archiveProgress,
+  countPending,
+  countStrategy,
+  makeArchiveState,
+  orderedFailures,
+} from './archive-state.ts';
+import { makeCheckpointWriter } from './checkpoint-writer.ts';
 import { causeMessage } from './errors.ts';
 import { describeArchiveFile, finalizeManifest } from './manifest.ts';
 import { omitUndefined } from './omit-undefined.ts';
 import { makeOutputBoundary } from './output-boundary.ts';
-import { announceDeferrals, summarizeRateLimits } from './rate-limit-report.ts';
+import { announceDeferrals, resumeCommand, summarizeRateLimits } from './rate-limit-report.ts';
 import {
   CurrentExecutionPermit,
   CurrentRequestLimits,
   DEFAULT_MAX_RATE_LIMIT_WAIT_SECONDS,
   deferralOf,
-  makeRequestActivity,
   secondsToMs,
 } from './request-policy.ts';
 
@@ -40,22 +47,6 @@ const archiveRunError =
       message: causeMessage(cause),
       cause,
     });
-
-/**
- * Position of a resource in the provider's discovery order, used to decide which resource owns a
- * contested file.
- */
-interface ResourceRank {
-  /**
-   * Provider-supplied discovery order.
-   */
-  readonly order: number;
-
-  /**
-   * Claim sequence that breaks ties between resources with the same order.
-   */
-  readonly sequence: number;
-}
 
 /**
  * Whether `incumbent` keeps a destination that `challenger` also wants.
@@ -78,97 +69,6 @@ type ResourceClaim = ResourceRank & {
 };
 
 /**
- * Everything one archive run accumulates while providers record resources, plus the claim
- * bookkeeping that keeps concurrent providers deterministic.
- */
-type ArchiveState = {
-  /**
-   * Inputs of this run.
-   */
-  readonly options: ArchiveRunOptions;
-
-  /**
-   * Absolute archive directory.
-   */
-  readonly rootDirectory: string;
-
-  /**
-   * Filesystem boundary every write goes through.
-   */
-  readonly outputBoundary: OutputBoundary;
-
-  /**
-   * Pages written so far, with their rank for ordering the manifest.
-   */
-  readonly pages: Array<{ readonly url: string; readonly title: string } & ResourceRank>;
-
-  /**
-   * The file that currently owns each archive-relative path, with its rank.
-   */
-  readonly files: Map<string, { readonly file: ArchiveFile } & ResourceRank>;
-
-  /**
-   * Recoverable failures in the order they happened.
-   */
-  readonly failures: Array<ArchiveFailure>;
-
-  /**
-   * Pages written per acquisition strategy.
-   */
-  readonly strategies: Record<string, number>;
-
-  /**
-   * Counters that grow as resources are claimed and written.
-   */
-  readonly counts: {
-    /**
-     * Media files written.
-     */
-    mediaDownloaded: number;
-
-    /**
-     * Discovery indexes written.
-     */
-    indexesDownloaded: number;
-
-    /**
-     * Next claim sequence number.
-     */
-    resourceSequence: number;
-  };
-
-  /**
-   * Provider keys and destinations already claimed.
-   */
-  readonly claimedResources: Set<string>;
-
-  /**
-   * One permit per destination, serializing ownership checks and writes.
-   */
-  readonly destinationSemaphores: Map<string, Semaphore.Semaphore>;
-
-  /**
-   * Limits concurrent media downloads to the run's concurrency.
-   */
-  readonly mediaSemaphore: Semaphore.Semaphore;
-
-  /**
-   * Media claimed but neither saved nor failed.
-   */
-  readonly pendingMedia: Set<ArchiveMedia>;
-
-  /**
-   * Background media downloads.
-   */
-  readonly mediaFibers: FiberSet.FiberSet<void>;
-
-  /**
-   * Rate-limit bookkeeping of this run.
-   */
-  readonly activity: RequestActivity;
-};
-
-/**
  * Runs provider acquisition while owning persistence, accounting, cleanup, and manifest
  * finalization.
  */
@@ -180,49 +80,75 @@ export const runArchive = Effect.fn('runArchive')(function* <E, R>(
   const outputBoundary = yield* makeOutputBoundary(rootDirectory).pipe(
     Effect.mapError(archiveRunError('create archive root')),
   );
-  const state: ArchiveState = {
-    options,
-    rootDirectory,
-    outputBoundary,
-    pages: [],
-    files: new Map(),
-    failures: [],
-    strategies: Object.fromEntries((options.strategyKeys ?? []).map((strategy) => [strategy, 0])),
-    counts: { mediaDownloaded: 0, indexesDownloaded: 0, resourceSequence: 0 },
-    claimedResources: new Set(),
-    destinationSemaphores: new Map(),
-    mediaSemaphore: yield* Semaphore.make(options.concurrency),
-    pendingMedia: new Set(),
-    mediaFibers: yield* FiberSet.make<void>(),
-    activity: makeRequestActivity(),
-  };
+  const state = yield* makeArchiveState(options, outputBoundary);
+  const checkpoint = checkpointWriter(state);
   const recorder: ArchiveRecorder = {
     writePage: writePageWith(state),
     writeIndex: writeIndexWith(state),
     downloadMedia: downloadMediaWith(state),
     recordFailure: recordFailureWith(state),
   };
-  const acquisition = yield* acquire(recorder).pipe(
-    Effect.provideService(CurrentRequestLimits, {
-      concurrency: options.concurrency,
-      requestsPerSecond: options.requestsPerSecond,
-      maxRateLimitWaitMs: secondsToMs(
-        options.maxRateLimitWait ?? DEFAULT_MAX_RATE_LIMIT_WAIT_SECONDS,
-      ),
-      verbose: options.verbose ?? false,
-      activity: state.activity,
-      queued: () => countPending(state),
-    }),
-  );
-  yield* FiberSet.awaitEmpty(state.mediaFibers);
-  return yield* summarizeRun(state, acquisition);
+  const limits: RequestLimits = {
+    concurrency: options.concurrency,
+    requestsPerSecond: options.requestsPerSecond,
+    maxRateLimitWaitMs: secondsToMs(
+      options.maxRateLimitWait ?? DEFAULT_MAX_RATE_LIMIT_WAIT_SECONDS,
+    ),
+    verbose: options.verbose ?? false,
+    activity: state.activity,
+    queued: () => countPending(state),
+    knownCooldowns: options.checkpointing?.restored?.cooldowns ?? new Map(),
+  };
+  const work = Effect.gen(function* () {
+    const acquisition = yield* acquire(recorder);
+    yield* FiberSet.awaitEmpty(state.mediaFibers);
+    return acquisition;
+  }).pipe(Effect.provideService(CurrentRequestLimits, limits));
+  const acquisition = yield* checkpoint === undefined
+    ? work
+    : checkpoint.saveWhile(work).pipe(
+        Effect.catchTag('OutputBoundaryError', (error) =>
+          Effect.fail(archiveRunError('save checkpoint')(error)),
+        ),
+        Effect.onError((cause) => keepProgress(state, checkpoint, cause)),
+      );
+  return yield* summarizeRun(state, acquisition, checkpoint);
 }, Effect.scoped);
 
 /**
- * Counts everything the run still has to do, including media.
+ * Creates the checkpoint writer of a resumable run, or returns `undefined` for other runs.
  */
-const countPending = (state: ArchiveState): number =>
-  (state.options.countPending?.() ?? 0) + state.pendingMedia.size;
+const checkpointWriter = (state: ArchiveState): CheckpointWriter | undefined => {
+  const { checkpointing } = state.options;
+  return (
+    checkpointing &&
+    makeCheckpointWriter(state.outputBoundary, () =>
+      checkpointing.describe(archiveProgress(state, checkpointing.restored?.cooldowns)),
+    )
+  );
+};
+
+/**
+ * Stops background downloads of a failed or interrupted run and saves what is left to do, or
+ * removes the checkpoint when resuming could not achieve anything.
+ */
+const keepProgress = (
+  state: ArchiveState,
+  checkpoint: CheckpointWriter,
+  cause: Cause.Cause<unknown>,
+) =>
+  Effect.gen(function* () {
+    yield* FiberSet.clear(state.mediaFibers);
+    if (countPending(state) === 0) {
+      yield* checkpoint.remove;
+      return;
+    }
+
+    yield* checkpoint.save;
+    if (Cause.hasInterrupts(cause)) {
+      yield* Console.log(`Interrupted. Resume with ${resumeCommand(state.rootDirectory)}`);
+    }
+  }).pipe(Effect.ignore);
 
 /**
  * Returns the per-destination permit that serializes ownership checks and writes.
@@ -312,10 +238,12 @@ const writePageWith =
       state.pages.push({
         url: page.url,
         title: page.title,
+        strategy: page.strategy,
         order: claim.order,
         sequence: claim.sequence,
       });
-      state.strategies[page.strategy] = (state.strategies[page.strategy] ?? 0) + 1;
+      countStrategy(state, page.strategy);
+      page.onSaved?.();
       return true;
     });
 
@@ -360,7 +288,7 @@ const downloadMediaWith =
         return false;
       }
 
-      state.pendingMedia.add(media);
+      state.pendingMedia.set(media, claim.order);
       yield* FiberSet.run(state.mediaFibers, settleMedia(state, media, claim));
       return true;
     });
@@ -378,7 +306,9 @@ const settleMedia = (state: ArchiveState, media: ArchiveMedia, claim: ResourceCl
     )
     .pipe(
       Effect.catch((error) =>
-        deferralOf(error) ? Effect.void : recordMediaFailure(state, media, error),
+        deferralOf(error)
+          ? Effect.void
+          : recordMediaFailure(state, media, { sequence: claim.sequence, error }),
       ),
     );
 
@@ -401,11 +331,15 @@ const writeMedia = (state: ArchiveState, media: ArchiveMedia, claim: ResourceCla
 /**
  * Records a media download failure and tells the run's observer about it.
  */
-const recordMediaFailure = (state: ArchiveState, media: ArchiveMedia, error: unknown) =>
+const recordMediaFailure = (
+  state: ArchiveState,
+  media: ArchiveMedia,
+  { sequence, error }: Pick<ResourceClaim, 'sequence'> & { readonly error: unknown },
+) =>
   Effect.gen(function* () {
     const failure = { url: media.url, message: causeMessage(error) };
     state.pendingMedia.delete(media);
-    state.failures.push(failure);
+    state.failures.push({ ...failure, sequence });
     if (state.options.onMediaFailure) {
       yield* state.options.onMediaFailure(failure);
     }
@@ -418,20 +352,31 @@ const recordFailureWith =
   (state: ArchiveState): ArchiveRecorder['recordFailure'] =>
   (failure) =>
     Effect.sync(() => {
-      state.failures.push(failure);
+      state.failures.push({ ...failure, sequence: state.counts.resourceSequence++ });
     });
 
 /**
  * Orders the written pages, finalizes the manifest and builds the run summary.
  */
-const summarizeRun = (state: ArchiveState, acquisition: ArchiveAcquisition) =>
+const summarizeRun = (
+  state: ArchiveState,
+  acquisition: ArchiveAcquisition,
+  checkpoint: CheckpointWriter | undefined,
+) =>
   Effect.gen(function* () {
-    const { options, rootDirectory, failures } = state;
+    const { options, rootDirectory } = state;
+    const failures = orderedFailures(state);
     const { mediaDownloaded, indexesDownloaded } = state.counts;
     const orderedPages = state.pages
       .toSorted((left, right) => left.order - right.order || left.sequence - right.sequence)
       .map(({ url, title }) => ({ url, title }));
-    const rateLimit = summarizeRateLimits(state.activity, countPending(state));
+    const pending = countPending(state);
+    const isResumable = checkpoint !== undefined && pending > 0;
+    const rateLimit = summarizeRateLimits(state.activity, pending, isResumable);
+    if (checkpoint) {
+      yield* checkpoint.save.pipe(Effect.mapError(archiveRunError('save checkpoint')));
+    }
+
     const manifest = yield* finalizeManifest(rootDirectory, {
       provider: options.provider,
       source: options.source,
@@ -448,7 +393,11 @@ const summarizeRun = (state: ArchiveState, acquisition: ArchiveAcquisition) =>
       cleanupEnabled: options.cleanupEnabled,
       ...omitUndefined({ rateLimit }),
     }).pipe(Effect.mapError(archiveRunError('finalize manifest')));
-    yield* announceDeferrals(state.activity, orderedPages.length, countPending(state));
+    if (checkpoint && !isResumable) {
+      yield* checkpoint.remove.pipe(Effect.mapError(archiveRunError('remove checkpoint')));
+    }
+
+    yield* announceDeferrals(state.activity, orderedPages.length, pending);
 
     return {
       provider: options.provider,

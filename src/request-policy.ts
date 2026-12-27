@@ -103,6 +103,11 @@ export type RequestLimits = {
    * Counts the work still queued, shown while waiting; `undefined` counts waiting requests.
    */
   readonly queued: (() => number) | undefined;
+
+  /**
+   * Cooldowns an earlier run left behind: epoch milliseconds by origin.
+   */
+  readonly knownCooldowns: ReadonlyMap<string, number>;
 };
 
 /**
@@ -119,6 +124,7 @@ export const CurrentRequestLimits = Context.Reference<RequestLimits>('docsdown/R
     verbose: false,
     activity: makeRequestActivity(),
     queued: undefined,
+    knownCooldowns: new Map(),
   }),
 });
 

@@ -86,6 +86,7 @@ const crawl = (
         verbose: false,
         activity: makeRequestActivity(),
         queued: undefined,
+        knownCooldowns: new Map(),
       }),
       Effect.provide(layer),
     );
@@ -291,9 +292,11 @@ describe('crawls sharing an origin', () => {
     );
     const starts = transport.requests.map(({ at }) => at);
     const slowCrawlEnd = transport.requests.findLastIndex(({ path: url }) => url === '/c');
-    const gaps = starts.slice(1, slowCrawlEnd + 1).map((at, index) => at - Number(starts[index]));
     expect(starts).toHaveLength(6);
-    expect(Math.min(...gaps)).toBeGreaterThanOrEqual(2);
+    // The clock runs on during file writes, which can only delay a request after its turn came.
+    const tooEarly = starts.slice(0, slowCrawlEnd + 1).filter((at, index) => at < 2 * index);
+    expect(tooEarly).toEqual([]);
+    expect(slowCrawlEnd).toBeGreaterThanOrEqual(2);
   });
 
   it('observes a cooldown left by a finished process before its first request', async () => {

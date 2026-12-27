@@ -94,7 +94,10 @@ export const simulatedTransport = (handler: TransportHandler) => {
 /**
  * A 429 response, with `Retry-After` when `retryAfter` is given.
  */
-export const tooManyRequests = (retryAfter?: string, headers: Record<string, string> = {}) =>
+export const tooManyRequests = (
+  retryAfter?: string,
+  headers: Record<string, string> = {},
+): Response =>
   new Response('slow down', {
     status: 429,
     headers: retryAfter === undefined ? headers : { ...headers, 'retry-after': retryAfter },
@@ -103,7 +106,7 @@ export const tooManyRequests = (retryAfter?: string, headers: Record<string, str
 /**
  * A successful Markdown response.
  */
-export const markdown = (body: string) =>
+export const markdown = (body: string): Response =>
   new Response(body, { headers: { 'content-type': 'text/markdown' } });
 
 /**

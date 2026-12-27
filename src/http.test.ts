@@ -93,6 +93,7 @@ const limits = (overrides: Partial<RequestLimits> = {}): RequestLimits => ({
   verbose: false,
   activity: makeRequestActivity(),
   queued: undefined,
+  knownCooldowns: new Map(),
   ...overrides,
 });
 

@@ -4,6 +4,7 @@ import type * as HttpClient from 'effect/http/HttpClient';
 import { Data } from 'effect';
 
 import type { ArchiveMedia } from './archive-media.ts';
+import type { ArchiveCheckpointing } from './archive-progress.ts';
 import type { DownloadStrategy, ProviderKind } from './providers.ts';
 import type { RateLimitReport } from './rate-limit-report.ts';
 
@@ -60,6 +61,11 @@ export interface ArchiveRunOptions {
    * Counts provider work besides media that is queued or deferred.
    */
   readonly countPending?: () => number;
+
+  /**
+   * Makes the run resumable; omission saves no checkpoint.
+   */
+  readonly checkpointing?: ArchiveCheckpointing;
 
   /**
    * Maximum accepted size for one media resource.
@@ -120,6 +126,11 @@ export interface ArchivePage {
    * Complete Markdown document to write.
    */
   readonly content: string;
+
+  /**
+   * Runs in the same step that records the page as saved, so a checkpoint sees both or neither.
+   */
+  readonly onSaved?: () => void;
 }
 
 /**

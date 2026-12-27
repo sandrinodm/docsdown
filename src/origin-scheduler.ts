@@ -7,7 +7,13 @@ import type { AdmissionDecision, RequestOutcome } from './origin-state.ts';
 import type { OriginStore } from './origin-store.ts';
 import type { RequestLimits } from './request-policy.ts';
 
-import { admitRequest, LEASE_DURATION_MS, reportOutcome, withoutCrawler } from './origin-state.ts';
+import {
+  admitRequest,
+  LEASE_DURATION_MS,
+  reportOutcome,
+  withKnownCooldown,
+  withoutCrawler,
+} from './origin-state.ts';
 import { makeMemoryOriginStore } from './origin-store.ts';
 import {
   CurrentExecutionPermit,
@@ -233,7 +239,7 @@ const awaitTurn = (local: LocalOrigin, waiter: Waiter): Effect.Effect<void> =>
   );
 
 /**
- * Waits for a change that affects waiters, but no longer than `waitMs` milliseconds.
+ * Waits for a change that affects waiters, for at most `waitMs` milliseconds.
  */
 const changedWithin = (changed: Deferred.Deferred<void>, waitMs: number): Effect.Effect<void> =>
   Effect.timeoutOrElse(Deferred.await(changed), {
@@ -380,7 +386,8 @@ const tryAdmit = Effect.fnUntraced(function* (
     leaseDurationMs,
   };
   const { decision, now } = yield* store.modify(local.origin, (record, time) => {
-    const [admission, next] = admitRequest(record, request, time);
+    const known = withKnownCooldown(record, limits.knownCooldowns.get(local.origin), time);
+    const [admission, next] = admitRequest(known, request, time);
     return [{ decision: admission, now: time }, next];
   });
   if (decision.kind === 'granted') {

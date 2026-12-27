@@ -10,6 +10,7 @@ import type { UpdateDocumentationSummary } from './update.ts';
 import { archiveConfigFilename } from './config.ts';
 import {
   acquireDownloadDestination,
+  expandHomePath,
   GLOBAL_DOCS_DIRECTORY,
   LOCAL_DOCS_DIRECTORY,
   resolveListTargets,
@@ -22,6 +23,7 @@ import { omitUndefined } from './omit-undefined.ts';
 import { packageVersion } from './package.ts';
 import { describeDeferral } from './rate-limit-report.ts';
 import { DEFAULT_MAX_RATE_LIMIT_WAIT_SECONDS } from './request-policy.ts';
+import { resumeArchive } from './resume.ts';
 import { makeSharedOriginStore, originStateDirectory } from './shared-origin-store.ts';
 import { downloadAndConfigure, updateDocumentationArchives } from './update.ts';
 
@@ -269,7 +271,7 @@ const printDownloadSummary = (summary: DownloadSummary) =>
 const failDeferredDownload = (
   summary: DownloadSummary,
 ): Effect.Effect<void, IncompleteDownloadError> => {
-  const deferral = describeDeferral(summary.rateLimit);
+  const deferral = describeDeferral(summary);
   return deferral === undefined
     ? Effect.void
     : Effect.fail(new IncompleteDownloadError({ message: deferral }));
@@ -414,6 +416,32 @@ const updateCommand = Command.make(
 );
 
 /**
+ * Exact archive directory continued by `docsdown resume`.
+ */
+const resumeOutputFlag = Flag.String('output').pipe(
+  Flag.withAlias('o'),
+  Flag.withDescription('Exact directory of the archive to continue'),
+);
+
+/**
+ * Recovery subcommand that continues one website download stopped by a rate limit or interruption.
+ */
+const resumeCommand = Command.make(
+  'resume',
+  { outputDirectory: resumeOutputFlag },
+  ({ outputDirectory }) =>
+    Effect.gen(function* () {
+      const summary = yield* resumeArchive(yield* expandHomePath(outputDirectory));
+      yield* printDownloadSummary(summary);
+      return yield* failDeferredDownload(summary);
+    }).pipe(asUserError),
+).pipe(
+  Command.withDescription(
+    'Continue one website download that was interrupted or stopped by a rate limit, using its original options',
+  ),
+);
+
+/**
  * Discovery subcommand that lists installed documentation archives, their paths, and sync metadata.
  */
 const listCommand = Command.make(
@@ -441,9 +469,11 @@ const listCommand = Command.make(
 );
 
 /**
- * Public CLI command supporting direct downloads, managed updates, and archive discovery.
+ * Public CLI command supporting direct downloads, managed updates, resuming, and archive discovery.
  */
-export const cli = downloadCommand.pipe(Command.withSubcommands([updateCommand, listCommand]));
+export const cli = downloadCommand.pipe(
+  Command.withSubcommands([updateCommand, resumeCommand, listCommand]),
+);
 
 /**
  * Fetch-based HTTP with per-request timeouts, retries, and rate limits shared with other docsdown

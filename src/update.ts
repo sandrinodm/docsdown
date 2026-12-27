@@ -146,7 +146,7 @@ export const updateDocumentationArchives = Effect.fn('updateDocumentationArchive
     }
 
     const summary = result.success;
-    const deferral = describeDeferral(summary.rateLimit);
+    const deferral = describeDeferral(summary);
     if (deferral !== undefined) {
       failures.push({ configPath: entry.path, message: deferral });
       continue;

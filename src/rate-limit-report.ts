@@ -1,4 +1,5 @@
 import { Console, Effect } from 'effect';
+import * as path from 'node:path';
 
 import type { RequestActivity } from './request-policy.ts';
 
@@ -35,11 +36,12 @@ export type RateLimitReport = {
 
 /**
  * Summarizes how rate limits affected a run with `pending` unfinished items, or returns `undefined`
- * when they did not.
+ * when they did not. `isResumable` tells whether a checkpoint covers the unfinished items.
  */
 export const summarizeRateLimits = (
   { throttledResponses, cooldownMs, deferred }: RequestActivity,
   pending: number,
+  isResumable: boolean,
 ): RateLimitReport | undefined => {
   if (throttledResponses === 0 && deferred.size === 0) {
     return undefined;
@@ -51,17 +53,51 @@ export const summarizeRateLimits = (
     cooldownMs: Math.round(cooldownMs),
     pending: deferred.size === 0 ? 0 : pending,
     earliestRetryAt: deferred.size === 0 ? null : new Date(Math.min(...retryTimes)).toISOString(),
-    resumable: false,
+    resumable: deferred.size > 0 && isResumable,
   };
 };
 
 /**
- * Explains what a rate limit left unfinished, or returns `undefined` when nothing is pending.
+ * Path characters that need no quoting in a shell.
  */
-export const describeDeferral = (report: RateLimitReport | undefined): string | undefined =>
-  report && report.earliestRetryAt !== null
-    ? `Archive remained partial: ${report.pending} item(s) deferred by a rate limit until ${report.earliestRetryAt}`
-    : undefined;
+const PLAIN_PATH_PATTERN = /^[\w./\\:-]+$/u;
+
+/**
+ * Returns the command that continues the archive in `rootDirectory`, with the path relative to the
+ * working directory when it lies beneath it.
+ */
+export const resumeCommand = (rootDirectory: string): string => {
+  const relative = path.relative(process.cwd(), rootDirectory);
+  const isBeneath = !relative.startsWith('..') && !path.isAbsolute(relative);
+  const shown = isBeneath ? `./${relative}` : rootDirectory;
+  return `docsdown resume --output ${PLAIN_PATH_PATTERN.test(shown) ? shown : JSON.stringify(shown)}`;
+};
+
+/**
+ * Explains what a rate limit left unfinished in the archive at `rootDirectory` and how to continue,
+ * or returns `undefined` when nothing is pending.
+ */
+export const describeDeferral = ({
+  rateLimit,
+  rootDirectory,
+}: {
+  /**
+   * Rate-limit outcome of the run.
+   */
+  readonly rateLimit?: RateLimitReport;
+
+  /**
+   * Absolute archive directory.
+   */
+  readonly rootDirectory: string;
+}): string | undefined => {
+  if (!rateLimit || rateLimit.earliestRetryAt === null) {
+    return undefined;
+  }
+
+  const outcome = `Archive remained partial: ${rateLimit.pending} item(s) deferred by a rate limit until ${rateLimit.earliestRetryAt}`;
+  return rateLimit.resumable ? `${outcome}\nResume with ${resumeCommand(rootDirectory)}` : outcome;
+};
 
 /**
  * Tells the user once per paused origin why work was left over.

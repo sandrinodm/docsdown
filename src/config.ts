@@ -155,7 +155,7 @@ const PositiveInt = Schema.Int.check(Schema.isGreaterThanOrEqualTo(1));
 /**
  * Runtime decoder for untrusted per-archive JSON configuration.
  */
-const ArchiveConfigSchema = Schema.Struct({
+export const ArchiveConfigSchema = Schema.Struct({
   /**
    * Configuration format version; only version 1 exists.
    */
