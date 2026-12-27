@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vite-plus/test';
 
 import type { RateLimitReport } from './rate-limit-report.ts';
 
-import { describeDeferral, resumeCommand } from './rate-limit-report.ts';
+import { describeDeferral, resumeCommand, shellPath } from './rate-limit-report.ts';
 
 const report: RateLimitReport = {
   throttledResponses: 1,
@@ -14,12 +14,25 @@ const report: RateLimitReport = {
 };
 
 describe('resume command', () => {
+  it('names an archive beneath the working directory by its relative path', () => {
+    expect(resumeCommand(path.resolve('docs/site'))).toBe('docsdown resume --output ./docs/site');
+  });
+
+  it('names an archive elsewhere by its absolute path', () => {
+    const directory = path.resolve('../elsewhere');
+    expect(resumeCommand(directory)).toBe(
+      `docsdown resume --output ${shellPath(directory, process.platform)}`,
+    );
+  });
+
   it.each([
-    { directory: path.resolve('docs/site'), expected: './docs/site' },
-    { directory: path.resolve('../elsewhere'), expected: path.resolve('../elsewhere') },
-    { directory: path.resolve('my docs'), expected: '"./my docs"' },
-  ])('names $expected', ({ directory, expected }) => {
-    expect(resumeCommand(directory)).toBe(`docsdown resume --output ${expected}`);
+    { platform: 'linux', value: '/docs/a-b_1', expected: '/docs/a-b_1' },
+    { platform: 'linux', value: '/my $HOME', expected: "'/my $HOME'" },
+    { platform: 'linux', value: "/it's", expected: String.raw`'/it'\''s'` },
+    { platform: 'win32', value: String.raw`C:\docs\RUNNER~1`, expected: 'C:/docs/RUNNER~1' },
+    { platform: 'win32', value: String.raw`C:\my docs`, expected: '"C:/my docs"' },
+  ] as const)('writes $value for $platform shells', ({ platform, value, expected }) => {
+    expect(shellPath(value, platform)).toBe(expected);
   });
 });
 

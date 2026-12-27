@@ -1,6 +1,3 @@
-import type { Duration } from 'effect';
-
-import { NodeServices } from '@effect/platform-node';
 import { Effect, Fiber, Layer, Schema } from 'effect';
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -12,11 +9,13 @@ import type { DownloadOptions } from './providers.ts';
 
 import {
   markdown,
+  observedNodeServices,
   runToCompletion,
   simulatedTransport,
   tooManyRequests,
 } from './http-transport.fixture.ts';
 import { JsonObject, readJson } from './json.fixture.ts';
+import { resumeCommand } from './rate-limit-report.ts';
 import { resumeArchive } from './resume.ts';
 import { downloadAndConfigure } from './update.ts';
 
@@ -68,18 +67,16 @@ const html = (body: string) =>
   new Response(`<html><body>${body}</body></html>`, { headers: { 'content-type': 'text/html' } });
 
 /**
- * Runs archive work on the test clock against a simulated site. Small clock steps keep a large
- * crawl from saving its progress after every page.
+ * Runs archive work on the test clock against a simulated site.
  */
 const run = async <A, E>(
   handler: TransportHandler,
   work: Effect.Effect<A, E, Layer.Success<ReturnType<typeof testLayer>>>,
-  step: Duration.Input = '1 second',
 ) => {
   const transport = simulatedTransport(handler);
   const summary = await work.pipe(
     Effect.forkChild,
-    Effect.flatMap((fiber) => runToCompletion(fiber, step)),
+    Effect.flatMap((fiber) => runToCompletion(fiber)),
     Effect.provide(testLayer(transport)),
     Effect.runPromise,
   );
@@ -87,7 +84,7 @@ const run = async <A, E>(
 };
 
 const testLayer = (transport: ReturnType<typeof simulatedTransport>) =>
-  Layer.mergeAll(transport.layer(), NodeServices.layer);
+  Layer.mergeAll(transport.layer(), observedNodeServices);
 
 const options = (overrides: Partial<DownloadOptions>) => ({
   url: `${SITE}/docs`,
@@ -107,9 +104,9 @@ const download = (handler: TransportHandler, overrides: Partial<DownloadOptions>
 const resume = (handler: TransportHandler) => run(handler, resumeArchive(outputDirectory));
 
 /**
- * Clock step for crawls of about a hundred pages.
+ * Longest real time for a download to reach the point where it is interrupted.
  */
-const SMALL_STEP = '20 millis';
+const INTERRUPT_WAIT = { timeout: 4000 };
 
 /**
  * Starts a download and interrupts it, as Ctrl+C does, once the server receives a request that
@@ -131,9 +128,11 @@ const interruptAt = async (
   });
   await Effect.gen(function* () {
     const fiber = yield* Effect.forkChild(downloadAndConfigure(options(overrides)));
-    yield* Effect.promise(() => vi.waitFor(() => expect(isReached).toBe(true)));
+    yield* Effect.promise(() => vi.waitFor(() => expect(isReached).toBe(true), INTERRUPT_WAIT));
     // Work that does not depend on the unanswered request finishes meanwhile.
-    yield* Effect.promise(() => vi.waitFor(() => expect(output).toContainEqual(DOWNLOADED_DOCS)));
+    yield* Effect.promise(() =>
+      vi.waitFor(() => expect(output).toContainEqual(DOWNLOADED_DOCS), INTERRUPT_WAIT),
+    );
     yield* Fiber.interrupt(fiber);
   }).pipe(Effect.provide(testLayer(transport)), Effect.runPromise);
 };
@@ -273,7 +272,7 @@ describe('resuming a deferred download', () => {
       const number = Number(/p(\d+)\.md$/u.exec(request.path)?.[1] ?? 0);
       return number > 95 ? tooManyRequests('3600') : site(request, index);
     };
-    const first = await run(throttledSite, downloadAndConfigure(options({})), SMALL_STEP);
+    const first = await download(throttledSite);
     expect(first.summary).toMatchObject({
       pagesDownloaded: 96,
       rateLimit: { resumable: true },
@@ -284,7 +283,7 @@ describe('resuming a deferred download', () => {
     expect(checkpoint.pendingPages).toHaveLength(17);
 
     await editCheckpoint({ cooldowns: [] });
-    const second = await run(site, resumeArchive(outputDirectory), SMALL_STEP);
+    const second = await resume(site);
     expect(second.summary).toMatchObject({ pagesDownloaded: 114, truncated: false, failures: [] });
     expect(new Set(second.summary.pages.map(({ url }) => url)).size).toBe(114);
     expect(pathsOf(second.requests)).not.toContain('/docs/p95.md');
@@ -383,9 +382,7 @@ const readConfigWithWait = async (maxRateLimitWait: number) => {
 describe('resuming an interrupted download', () => {
   it('finishes interrupted media without fetching its page again', async () => {
     await interruptAt(({ path: url }) => url === '/logo.png', smallSite(), { maxPages: 1 });
-    expect(output.at(-1)).toBe(
-      `Interrupted. Resume with docsdown resume --output ${outputDirectory}`,
-    );
+    expect(output.at(-1)).toBe(`Interrupted. Resume with ${resumeCommand(outputDirectory)}`);
     expect(await readdir(outputDirectory)).not.toContain('.docsdown.lock');
     expect(await readCheckpoint()).toMatchObject({
       pages: [{ url: `${SITE}/docs` }],

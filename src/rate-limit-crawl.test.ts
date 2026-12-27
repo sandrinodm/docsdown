@@ -1,4 +1,3 @@
-import { NodeServices } from '@effect/platform-node';
 import { Effect, Layer } from 'effect';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -12,6 +11,7 @@ import { downloadSite } from './downloader.ts';
 import { downloadGitHubRepository, githubProviderConfig } from './github.ts';
 import {
   markdown,
+  observedNodeServices,
   runToCompletion,
   simulatedTransport,
   tooManyRequests,
@@ -62,7 +62,7 @@ const crawl = async (handler: TransportHandler, overrides: Partial<DownloadOptio
   const summary = await downloadSite(options(overrides)).pipe(
     Effect.forkChild,
     Effect.flatMap((fiber) => runToCompletion(fiber)),
-    Effect.provide(Layer.mergeAll(layer(), NodeServices.layer)),
+    Effect.provide(Layer.mergeAll(layer(), observedNodeServices)),
     Effect.runPromise,
   );
   return { summary, requests, manifest: await readManifest() };
@@ -81,7 +81,7 @@ const download = async (handler: TransportHandler) => {
   ).pipe(
     Effect.forkChild,
     Effect.flatMap((fiber) => runToCompletion(fiber)),
-    Effect.provide(Layer.mergeAll(layer(), NodeServices.layer)),
+    Effect.provide(Layer.mergeAll(layer(), observedNodeServices)),
     Effect.runPromise,
   );
   return { summary, requests };

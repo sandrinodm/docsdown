@@ -58,9 +58,24 @@ export const summarizeRateLimits = (
 };
 
 /**
- * Path characters that need no quoting in a shell.
+ * Paths that every shell reads as one literal argument.
  */
-const PLAIN_PATH_PATTERN = /^[\w./\\:-]+$/u;
+const PLAIN_PATH_PATTERN = /^[\w./:~@+-]+$/u;
+
+/**
+ * Formats a path as one argument for the shells of `platform`. Windows paths get forward slashes,
+ * which Command Prompt, PowerShell and Git Bash all accept for a program argument.
+ */
+export const shellPath = (value: string, platform: NodeJS.Platform): string => {
+  const isWindows = platform === 'win32';
+  const portable = isWindows ? value.replaceAll('\\', '/') : value;
+  if (PLAIN_PATH_PATTERN.test(portable)) {
+    return portable;
+  }
+
+  // Windows names cannot contain double quotes; POSIX shells expand variables inside them.
+  return isWindows ? `"${portable}"` : `'${portable.replaceAll("'", String.raw`'\''`)}'`;
+};
 
 /**
  * Returns the command that continues the archive in `rootDirectory`, with the path relative to the
@@ -70,7 +85,7 @@ export const resumeCommand = (rootDirectory: string): string => {
   const relative = path.relative(process.cwd(), rootDirectory);
   const isBeneath = !relative.startsWith('..') && !path.isAbsolute(relative);
   const shown = isBeneath ? `./${relative}` : rootDirectory;
-  return `docsdown resume --output ${PLAIN_PATH_PATTERN.test(shown) ? shown : JSON.stringify(shown)}`;
+  return `docsdown resume --output ${shellPath(shown, process.platform)}`;
 };
 
 /**

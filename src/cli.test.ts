@@ -534,39 +534,44 @@ describe('CLI migration compatibility', () => {
 });
 
 describe('docsdown resume', () => {
-  it('continues after Ctrl+C without fetching saved pages again', { timeout: 20_000 }, async () => {
-    const imageRequested = Promise.withResolvers<void>();
-    const site = await imageSite(() => imageRequested.resolve());
-    try {
-      const running = runCli(site.url, '--output', site.outputDirectory);
-      // The page is reported as downloaded once its file is saved.
-      const pageSaved = new Promise<void>((resolve) => {
-        running.child.stdout?.on('data', (chunk) => {
-          if (String(chunk).includes('Downloaded ')) {
-            resolve();
-          }
+  // Windows ends a child process at once instead of delivering SIGINT to it.
+  it.skipIf(process.platform === 'win32')(
+    'continues after Ctrl+C without fetching saved pages again',
+    { timeout: 20_000 },
+    async () => {
+      const imageRequested = Promise.withResolvers<void>();
+      const site = await imageSite(() => imageRequested.resolve());
+      try {
+        const running = runCli(site.url, '--output', site.outputDirectory);
+        // The page is reported as downloaded once its file is saved.
+        const pageSaved = new Promise<void>((resolve) => {
+          running.child.stdout?.on('data', (chunk) => {
+            if (String(chunk).includes('Downloaded ')) {
+              resolve();
+            }
+          });
         });
-      });
-      await Promise.all([imageRequested.promise, pageSaved]);
-      running.child.kill('SIGINT');
-      await expect(running).rejects.toMatchObject({
-        stdout: expect.stringContaining('Interrupted. Resume with docsdown resume --output '),
-      });
+        await Promise.all([imageRequested.promise, pageSaved]);
+        running.child.kill('SIGINT');
+        await expect(running).rejects.toMatchObject({
+          stdout: expect.stringContaining('Interrupted. Resume with docsdown resume --output '),
+        });
 
-      const resumed = await runCli('resume', '--output', site.outputDirectory);
-      expect(resumed.stdout).toContain(
-        'Saved 1 page(s), 0 discovery index(es), and 1 media file(s)',
-      );
-      expect(site.requests.filter((url) => url === '/docs.md')).toHaveLength(1);
+        const resumed = await runCli('resume', '--output', site.outputDirectory);
+        expect(resumed.stdout).toContain(
+          'Saved 1 page(s), 0 discovery index(es), and 1 media file(s)',
+        );
+        expect(site.requests.filter((url) => url === '/docs.md')).toHaveLength(1);
 
-      await expect(runCli('resume', '--output', site.outputDirectory)).rejects.toMatchObject({
-        code: 1,
-        stderr: expect.stringContaining('no unfinished website download'),
-      });
-    } finally {
-      await site.close();
-    }
-  });
+        await expect(runCli('resume', '--output', site.outputDirectory)).rejects.toMatchObject({
+          code: 1,
+          stderr: expect.stringContaining('no unfinished website download'),
+        });
+      } finally {
+        await site.close();
+      }
+    },
+  );
 
   it(
     'exits with an error and the resume command after a deferral',

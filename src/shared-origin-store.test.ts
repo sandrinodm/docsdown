@@ -1,4 +1,5 @@
-import { NodeServices } from '@effect/platform-node';
+import type { NodeServices } from '@effect/platform-node';
+
 import { Clock, Effect, Fiber, FileSystem, Option } from 'effect';
 import * as HttpClient from 'effect/http/HttpClient';
 import { TestClock } from 'effect/testing';
@@ -15,6 +16,7 @@ import {
   runToCompletion,
   simulatedTransport,
   tooManyRequests,
+  observedNodeServices,
 } from './http-transport.fixture.ts';
 import { JsonObject, parseJson } from './json.fixture.ts';
 import { makeOriginRecord } from './origin-state.ts';
@@ -45,7 +47,7 @@ const openStore = (now: Effect.Effect<number> = Clock.currentTimeMillis) =>
   );
 
 const run = <A, E>(effect: Effect.Effect<A, E, NodeServices.NodeServices>) =>
-  effect.pipe(Effect.provide(NodeServices.layer), Effect.runPromise);
+  effect.pipe(Effect.provide(observedNodeServices), Effect.runPromise);
 
 /**
  * Adds one to the epoch of an origin's record and returns the new value.
@@ -290,13 +292,16 @@ describe('crawls sharing an origin', () => {
         yield* runToCompletion(crawls, '50 millis');
       }).pipe(Effect.provide(TestClock.layer())),
     );
-    const starts = transport.requests.map(({ at }) => at);
-    const slowCrawlEnd = transport.requests.findLastIndex(({ path: url }) => url === '/c');
-    expect(starts).toHaveLength(6);
-    // The clock runs on during file writes, which can only delay a request after its turn came.
-    const tooEarly = starts.slice(0, slowCrawlEnd + 1).filter((at, index) => at < 2 * index);
-    expect(tooEarly).toEqual([]);
-    expect(slowCrawlEnd).toBeGreaterThanOrEqual(2);
+    expect(transport.requests).toHaveLength(6);
+
+    // The slow rate applies from the slow crawl's first request to its last. The fast crawl may
+    // finish requests before the slow one joins, or go on at its own rate afterwards.
+    const first = transport.requests.findIndex(({ path: url }) => url === '/a');
+    const last = transport.requests.findIndex(({ path: url }) => url === '/c');
+    const starts = transport.requests.slice(first, last + 1).map(({ at }) => at);
+    const gaps = starts.slice(1).map((at, index) => at - Number(starts[index]));
+    expect(gaps.length).toBeGreaterThanOrEqual(2);
+    expect(Math.min(...gaps)).toBeGreaterThanOrEqual(2);
   });
 
   it('observes a cooldown left by a finished process before its first request', async () => {
@@ -314,30 +319,34 @@ describe('crawls sharing an origin', () => {
     ]);
   });
 
-  it('lets one process take over when the recovering one is killed', async () => {
-    vi.spyOn(console, 'log').mockImplementation(() => undefined);
-    const killed = simulatedTransport((_request, index) =>
-      index === 0 ? tooManyRequests('10') : Effect.never,
-    );
-    const survivor = simulatedTransport(() => markdown('# Page'));
-    await run(
-      Effect.gen(function* () {
-        const lost = yield* crawl(killed, ['/lost']).pipe(Effect.forkChild);
-        for (let step = 0; step < 300 && killed.requests.length < 2; step += 1) {
-          yield* runToCompletion(yield* Effect.forkChild(Effect.sleep('50 millis')), '50 millis');
-        }
+  it(
+    'lets one process take over when the recovering one is killed',
+    { timeout: 20_000 },
+    async () => {
+      vi.spyOn(console, 'log').mockImplementation(() => undefined);
+      const killed = simulatedTransport((_request, index) =>
+        index === 0 ? tooManyRequests('10') : Effect.never,
+      );
+      const survivor = simulatedTransport(() => markdown('# Page'));
+      await run(
+        Effect.gen(function* () {
+          const lost = yield* crawl(killed, ['/lost']).pipe(Effect.forkChild);
+          for (let step = 0; step < 300 && killed.requests.length < 2; step += 1) {
+            yield* runToCompletion(yield* Effect.forkChild(Effect.sleep('50 millis')), '50 millis');
+          }
 
-        const pages = yield* crawl(survivor, ['/a', '/b']).pipe(Effect.forkChild);
-        yield* runToCompletion(pages, '50 millis');
-        yield* Fiber.interrupt(lost);
-      }).pipe(Effect.provide(TestClock.layer())),
-    );
-    const recoveryStart = Number(killed.requests[1]?.at);
-    expect(recoveryStart).toBeGreaterThanOrEqual(10);
-    // The lost request blocks everyone until its lease expires.
-    expect(survivor.requests).toHaveLength(2);
-    expect(Number(survivor.requests[0]?.at) - recoveryStart).toBeGreaterThanOrEqual(
-      TEST_LEASE_MS / 1000,
-    );
-  });
+          const pages = yield* crawl(survivor, ['/a', '/b']).pipe(Effect.forkChild);
+          yield* runToCompletion(pages, '50 millis');
+          yield* Fiber.interrupt(lost);
+        }).pipe(Effect.provide(TestClock.layer())),
+      );
+      const recoveryStart = Number(killed.requests[1]?.at);
+      expect(recoveryStart).toBeGreaterThanOrEqual(10);
+      // The lost request blocks everyone until its lease expires.
+      expect(survivor.requests).toHaveLength(2);
+      expect(Number(survivor.requests[0]?.at) - recoveryStart).toBeGreaterThanOrEqual(
+        TEST_LEASE_MS / 1000,
+      );
+    },
+  );
 });

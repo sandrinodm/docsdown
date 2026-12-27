@@ -1,7 +1,8 @@
 import type { Duration } from 'effect';
 import type { HttpClientError } from 'effect/http/HttpClientError';
 
-import { Clock, Effect, Fiber, Layer } from 'effect';
+import { NodeServices } from '@effect/platform-node';
+import { Clock, Effect, Fiber, FileSystem, Layer } from 'effect';
 import * as HttpClient from 'effect/http/HttpClient';
 import * as HttpClientResponse from 'effect/http/HttpClientResponse';
 import { TestClock } from 'effect/testing';
@@ -110,9 +111,84 @@ export const markdown = (body: string): Response =>
   new Response(body, { headers: { 'content-type': 'text/markdown' } });
 
 /**
- * Lets callbacks of finished I/O run before the test clock moves on.
+ * File operations of the current test file that have not finished.
  */
-const settleIo = Effect.promise(
+let activeFileOperations = 0;
+
+/**
+ * Counts an operation for as long as it runs.
+ */
+const whileCounted = <A, E, R>(operation: Effect.Effect<A, E, R>) =>
+  Effect.suspend(() => {
+    activeFileOperations += 1;
+    return Effect.ensuring(
+      operation,
+      Effect.sync(() => {
+        activeFileOperations -= 1;
+      }),
+    );
+  });
+
+/**
+ * Counts an operation that also works with files when its scope closes, such as removing a
+ * temporary file. Finalizers run in reverse order, so the two added here enclose that cleanup.
+ */
+const whileCountedWithCleanup = <A, E, R>(operation: Effect.Effect<A, E, R>) =>
+  Effect.gen(function* () {
+    let isCleaningUp = false;
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        activeFileOperations -= isCleaningUp ? 1 : 0;
+      }),
+    );
+    const result = yield* whileCounted(operation);
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        isCleaningUp = true;
+        activeFileOperations += 1;
+      }),
+    );
+    return result;
+  });
+
+/**
+ * Real Node services whose file operations, as far as docsdown uses them, {@link runToCompletion}
+ * waits for before it moves the test clock, so slow disks cannot change simulated times.
+ */
+export const observedNodeServices = Layer.provideMerge(
+  Layer.effect(
+    FileSystem.FileSystem,
+    Effect.map(FileSystem.FileSystem, (fileSystem) => ({
+      ...fileSystem,
+      exists: (...args) => whileCounted(fileSystem.exists(...args)),
+      lstat: (...args) => whileCounted(fileSystem.lstat(...args)),
+      makeDirectory: (...args) => whileCounted(fileSystem.makeDirectory(...args)),
+      makeTempFileScoped: (...args) =>
+        whileCountedWithCleanup(fileSystem.makeTempFileScoped(...args)),
+      open: (...args) => whileCountedWithCleanup(fileSystem.open(...args)),
+      readDirectory: (...args) => whileCounted(fileSystem.readDirectory(...args)),
+      readFile: (...args) => whileCounted(fileSystem.readFile(...args)),
+      readFileString: (...args) => whileCounted(fileSystem.readFileString(...args)),
+      realPath: (...args) => whileCounted(fileSystem.realPath(...args)),
+      remove: (...args) => whileCounted(fileSystem.remove(...args)),
+      rename: (...args) => whileCounted(fileSystem.rename(...args)),
+      stat: (...args) => whileCounted(fileSystem.stat(...args)),
+      writeFile: (...args) => whileCounted(fileSystem.writeFile(...args)),
+      writeFileString: (...args) => whileCounted(fileSystem.writeFileString(...args)),
+    })),
+  ),
+  NodeServices.layer,
+);
+
+/**
+ * Event loop turns without file activity after which the simulated work only waits for the clock.
+ */
+const QUIET_TURNS = 3;
+
+/**
+ * Waits for one turn of the event loop, so callbacks of finished I/O run.
+ */
+const nextTurn = Effect.promise(
   () =>
     new Promise<void>((resolve) => {
       setImmediate(resolve);
@@ -120,13 +196,24 @@ const settleIo = Effect.promise(
 );
 
 /**
+ * Waits until the simulated work has no file operation left to finish.
+ */
+const settleIo = Effect.gen(function* () {
+  let quietTurns = 0;
+  while (quietTurns < QUIET_TURNS) {
+    yield* nextTurn;
+    quietTurns = activeFileOperations > 0 ? 0 : quietTurns + 1;
+  }
+});
+
+/**
  * Most clock steps before work counts as stuck.
  */
 const MAX_STEPS = 5000;
 
 /**
- * Advances the test clock step by step until `fiber` finishes, letting real I/O such as body reads
- * and file writes settle in between.
+ * Advances the test clock step by step until `fiber` finishes. The work must use
+ * {@link observedNodeServices}, so its file operations settle between two steps.
  */
 export const runToCompletion = <A, E>(
   fiber: Fiber.Fiber<A, E>,
