@@ -9,6 +9,7 @@ import { extractLlmsIndexLinks, llmsIndexCandidates, looksLikeLlmsIndex } from '
 import { resolveHttpReference } from './markdown.ts';
 import { packageUserAgent } from './package.ts';
 import { markdownSuffixUrl } from './paths.ts';
+import { CurrentRequestStrategy, deferralOf } from './request-policy.ts';
 
 /**
  * How much of a response body is inspected when deciding whether it is a complete HTML document.
@@ -131,7 +132,7 @@ export const discoverLlmsIndexes = Effect.fnUntraced(function* (
   const responses = yield* Effect.forEach(
     llmsIndexCandidates(startUrl, scopePath),
     (candidate) =>
-      optionalRequestText(candidate.url, 'text/markdown, text/plain;q=0.9').pipe(
+      optionalRequestText(candidate.url, 'text/markdown, text/plain;q=0.9', 'llms-index').pipe(
         Effect.map((response) => ({ ...candidate, response })),
       ),
     { concurrency },
@@ -162,18 +163,25 @@ export const discoverLlmsIndexes = Effect.fnUntraced(function* (
  * 2. The page itself with `Accept: text/markdown`, accepting only a Markdown content type.
  * 3. The page itself as HTML, which is converted unless the server answered with Markdown after all.
  *
- * Fails with a `DownloadError` listing the HTTP statuses seen when no strategy succeeds.
+ * Fails with a `DownloadError` listing the HTTP statuses seen when no strategy succeeds, and with
+ * an `OriginDeferredError` as soon as the origin is paused for too long: another representation
+ * comes from the same origin.
  */
 export const fetchDocument = Effect.fn('fetchDocument')(function* (url: URL) {
   const suffixResponse = yield* optionalRequestText(
     markdownSuffixUrl(url),
     'text/markdown, text/plain;q=0.9, text/html;q=0.2',
+    'markdown-suffix',
   );
   if (isSuccess(suffixResponse) && isUsableMarkdown(suffixResponse, false)) {
     return documentSource(suffixResponse, 'markdown-suffix');
   }
 
-  const negotiatedResponse = yield* optionalRequestText(url, 'text/markdown');
+  const negotiatedResponse = yield* optionalRequestText(
+    url,
+    'text/markdown',
+    'markdown-content-negotiation',
+  );
   if (isSuccess(negotiatedResponse) && isUsableMarkdown(negotiatedResponse, true)) {
     return documentSource(negotiatedResponse, 'markdown-content-negotiation');
   }
@@ -181,6 +189,7 @@ export const fetchDocument = Effect.fn('fetchDocument')(function* (url: URL) {
   const htmlResponse = yield* optionalRequestText(
     url,
     'text/html,application/xhtml+xml;q=0.9,text/plain;q=0.5',
+    'html-conversion',
   );
   if (!isSuccess(htmlResponse)) {
     const statuses = [suffixResponse, negotiatedResponse, htmlResponse]
@@ -228,7 +237,11 @@ export const extractHtmlLinks = (html: string, base: URL): ReadonlyArray<URL> =>
  * when the request fails or the response is not an HTML document.
  */
 export const discoverHtmlLinks = Effect.fnUntraced(function* (url: URL) {
-  const response = yield* optionalRequestText(url, 'text/html,application/xhtml+xml;q=0.9');
+  const response = yield* optionalRequestText(
+    url,
+    'text/html,application/xhtml+xml;q=0.9',
+    'navigation',
+  );
   if (!isSuccess(response) || !looksLikeHtml(response.body)) {
     return [];
   }
@@ -280,10 +293,16 @@ const requestText = Effect.fnUntraced(function* (url: URL, accept: string) {
 
 /**
  * Converts transport and response-body failures into a missing probe so fallback strategies can
- * continue.
+ * continue. A paused origin is no missing resource, so its deferral still fails the caller.
  */
-const optionalRequestText = (url: URL, accept: string) =>
-  requestText(url, accept).pipe(Effect.catchTag('HttpClientError', () => Effect.undefined));
+const optionalRequestText = (url: URL, accept: string, strategy: string) =>
+  requestText(url, accept).pipe(
+    Effect.catchTag('HttpClientError', (error) => {
+      const deferral = deferralOf(error);
+      return deferral ? Effect.fail(deferral) : Effect.undefined;
+    }),
+    Effect.provideService(CurrentRequestStrategy, strategy),
+  );
 
 /**
  * Narrows optional probe responses to the HTTP success range.

@@ -85,6 +85,21 @@ describe('provider selection', () => {
     ).rejects.toThrow('--concurrency must be an integer of at least 1');
   });
 
+  it.each([
+    { invalid: { requestsPerSecond: 0 }, message: '--requests-per-second must be' },
+    { invalid: { requestsPerSecond: Number.NaN }, message: '--requests-per-second must be' },
+    { invalid: { maxRateLimitWait: -1 }, message: '--max-rate-limit-wait must be' },
+    { invalid: { maxRateLimitWait: 0.5 }, message: '--max-rate-limit-wait must be' },
+  ])('rejects $invalid before any request', async ({ invalid, message }) => {
+    const error = await downloadDocumentation({
+      ...options,
+      ...invalid,
+      provider: 'website',
+    }).pipe(Effect.flip, Effect.provide(TestLayer), Effect.runPromise);
+    expect(error).toMatchObject({ _tag: 'InvalidOptionsError' });
+    expect(error.message).toContain(message);
+  });
+
   it('dispatches GitHub URLs through the GitHub adapter', async () => {
     await expect(
       downloadDocumentation({

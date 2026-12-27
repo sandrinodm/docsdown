@@ -19,6 +19,8 @@ import { resilientHttpClientLayer } from './http.ts';
 import { encodeArchiveListJson, formatArchiveList, listDocumentationArchives } from './list.ts';
 import { omitUndefined } from './omit-undefined.ts';
 import { packageVersion } from './package.ts';
+import { describeDeferral } from './rate-limit-report.ts';
+import { DEFAULT_MAX_RATE_LIMIT_WAIT_SECONDS } from './request-policy.ts';
 import { downloadAndConfigure, updateDocumentationArchives } from './update.ts';
 
 /**
@@ -99,6 +101,26 @@ const concurrencyFlag = Flag.Int('concurrency').pipe(
 );
 
 /**
+ * Optional request rate for sites that need steady, slow traffic.
+ */
+const requestsPerSecondFlag = Flag.Finite('requests-per-second').pipe(
+  Flag.optional,
+  Flag.withDescription(
+    'Optional limit for request starts per second and origin, such as 0.5; omitted sends requests unpaced',
+  ),
+);
+
+/**
+ * Optional cap on the time spent waiting for rate limits to end.
+ */
+const maxRateLimitWaitFlag = Flag.Int('max-rate-limit-wait').pipe(
+  Flag.optional,
+  Flag.withDescription(
+    `Seconds to wait out rate limits of one origin before saving a partial archive (default ${DEFAULT_MAX_RATE_LIMIT_WAIT_SECONDS}); 0 never waits`,
+  ),
+);
+
+/**
  * Optional crawl ceiling for callers that intentionally want a partial archive.
  */
 const maxPagesFlag = Flag.Int('max-pages').pipe(
@@ -171,6 +193,16 @@ const githubToken = Config.option(Config.Redacted('GITHUB_TOKEN')).pipe(
 );
 
 /**
+ * Download that saved a partial archive because its source stayed rate limited.
+ */
+class IncompleteDownloadError extends Data.TaggedError('IncompleteDownloadError')<{
+  /**
+   * Explanation shown after the download summary.
+   */
+  readonly message: string;
+}> {}
+
+/**
  * Aggregate outcome of an update run in which at least one archive stayed partial or failed.
  */
 class IncompleteUpdateError extends Data.TaggedError('IncompleteUpdateError')<{
@@ -230,6 +262,18 @@ const printDownloadSummary = (summary: DownloadSummary) =>
   });
 
 /**
+ * Fails a download that left work behind because of a rate limit; succeeds otherwise.
+ */
+const failDeferredDownload = (
+  summary: DownloadSummary,
+): Effect.Effect<void, IncompleteDownloadError> => {
+  const deferral = describeDeferral(summary.rateLimit);
+  return deferral === undefined
+    ? Effect.void
+    : Effect.fail(new IncompleteDownloadError({ message: deferral }));
+};
+
+/**
  * Fails an update run that found no archives or could not refresh all of them; succeeds otherwise.
  */
 const failIncompleteUpdate = (
@@ -265,6 +309,8 @@ const downloadCommand = Command.make('docsdown', {
   outputDirectory: outputFlag,
   name: nameFlag,
   concurrency: concurrencyFlag,
+  requestsPerSecond: requestsPerSecondFlag,
+  maxRateLimitWait: maxRateLimitWaitFlag,
   maxPages: maxPagesFlag,
   maxMediaMb: maxMediaMbFlag,
   singlePage: singlePageFlag,
@@ -281,6 +327,8 @@ const downloadCommand = Command.make('docsdown', {
       outputDirectory,
       name,
       concurrency,
+      requestsPerSecond,
+      maxRateLimitWait,
       maxPages,
       maxMediaMb,
       singlePage,
@@ -312,9 +360,15 @@ const downloadCommand = Command.make('docsdown', {
             verbose,
             provider,
             githubPaths: include,
-            ...omitUndefined({ maxPages: Option.getOrUndefined(maxPages), githubToken: token }),
+            ...omitUndefined({
+              requestsPerSecond: Option.getOrUndefined(requestsPerSecond),
+              maxRateLimitWait: Option.getOrUndefined(maxRateLimitWait),
+              maxPages: Option.getOrUndefined(maxPages),
+              githubToken: token,
+            }),
           });
           yield* printDownloadSummary(summary);
+          return yield* failDeferredDownload(summary);
         }),
       ).pipe(asUserError),
   ),

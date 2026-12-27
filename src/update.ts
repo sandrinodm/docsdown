@@ -18,6 +18,7 @@ import {
 import { omitUndefined } from './omit-undefined.ts';
 import { makeOutputBoundary } from './output-boundary.ts';
 import { downloadDocumentation } from './providers.ts';
+import { describeDeferral } from './rate-limit-report.ts';
 
 /**
  * Options controlling a recursive update of managed documentation archives.
@@ -145,6 +146,12 @@ export const updateDocumentationArchives = Effect.fn('updateDocumentationArchive
     }
 
     const summary = result.success;
+    const deferral = describeDeferral(summary.rateLimit);
+    if (deferral !== undefined) {
+      failures.push({ configPath: entry.path, message: deferral });
+      continue;
+    }
+
     if (summary.truncated || summary.failures.length > 0 || summary.cleanupFailures > 0) {
       failures.push({
         configPath: entry.path,

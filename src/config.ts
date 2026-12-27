@@ -45,6 +45,16 @@ export interface ArchiveDownloadSettings {
   readonly concurrency: number;
 
   /**
+   * Optional request starts per second and origin.
+   */
+  readonly requestsPerSecond?: number;
+
+  /**
+   * Optional seconds to wait out cooldowns of one origin.
+   */
+  readonly maxRateLimitWait?: number;
+
+  /**
    * Optional maximum number of Markdown pages selected per run.
    */
   readonly maxPages?: number;
@@ -171,6 +181,16 @@ const ArchiveConfigSchema = Schema.Struct({
     concurrency: PositiveInt,
 
     /**
+     * Optional request rate per origin, above 0 when present.
+     */
+    requestsPerSecond: Schema.optionalKey(Schema.Finite.check(Schema.isGreaterThan(0))),
+
+    /**
+     * Optional cooldown budget in seconds, at least 0 when present.
+     */
+    maxRateLimitWait: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
+
+    /**
      * Optional page limit, at least 1 when present.
      */
     maxPages: Schema.optionalKey(PositiveInt),
@@ -231,7 +251,11 @@ export const makeArchiveConfig = (
   provider,
   options: {
     concurrency: options.concurrency,
-    ...omitUndefined({ maxPages: options.maxPages }),
+    ...omitUndefined({
+      requestsPerSecond: options.requestsPerSecond,
+      maxRateLimitWait: options.maxRateLimitWait,
+      maxPages: options.maxPages,
+    }),
     maxMediaBytes: options.maxMediaBytes,
     singlePage: options.singlePage,
     keepStale: options.keepStale,

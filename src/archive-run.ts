@@ -1,279 +1,33 @@
-import type { FileSystem } from 'effect';
-import type * as HttpClient from 'effect/http/HttpClient';
-
-import { Data, Effect, Semaphore } from 'effect';
+import { Effect, FiberSet, Semaphore } from 'effect';
 import * as path from 'node:path';
 
 import type { ArchiveMedia } from './archive-media.ts';
+import type {
+  ArchiveAcquisition,
+  ArchiveFailure,
+  ArchiveRecorder,
+  ArchiveRunOptions,
+  ArchiveRunSummary,
+} from './archive-run.types.ts';
 import type { ArchiveFile } from './manifest.ts';
 import type { OutputBoundary } from './output-boundary.ts';
-import type { DownloadStrategy, ProviderKind } from './providers.ts';
+import type { RequestActivity } from './request-policy.ts';
 
 import { fetchMedia } from './archive-media.ts';
+import { ArchiveRunError } from './archive-run.types.ts';
 import { causeMessage } from './errors.ts';
 import { describeArchiveFile, finalizeManifest } from './manifest.ts';
+import { omitUndefined } from './omit-undefined.ts';
 import { makeOutputBoundary } from './output-boundary.ts';
-
-/**
- * Inputs that remain constant throughout one archive attempt.
- */
-export interface ArchiveRunOptions {
-  /**
-   * Provider adapter discovering resources for this run.
-   */
-  readonly provider: ProviderKind;
-
-  /**
-   * Canonical source URL persisted in the manifest.
-   */
-  readonly source: string;
-
-  /**
-   * Primary discovery scope retained for schema compatibility.
-   */
-  readonly scopePath: string;
-
-  /**
-   * Exact scopes represented by the archive.
-   */
-  readonly scopePaths: ReadonlyArray<string>;
-
-  /**
-   * Exact destination directory for the archive.
-   */
-  readonly outputDirectory: string;
-
-  /**
-   * Maximum number of concurrent media requests.
-   */
-  readonly concurrency: number;
-
-  /**
-   * Maximum accepted size for one media resource.
-   */
-  readonly maxMediaBytes: number;
-
-  /**
-   * Whether a complete run may remove stale owned files.
-   */
-  readonly cleanupEnabled: boolean;
-
-  /**
-   * Strategy keys that must remain visible even when no page uses them.
-   */
-  readonly strategyKeys?: ReadonlyArray<DownloadStrategy>;
-
-  /**
-   * Optional progress observer invoked when one media resource fails.
-   */
-  readonly onMediaFailure?: (failure: ArchiveFailure) => Effect.Effect<void>;
-}
-
-/**
- * One normalized page ready to be persisted by the archive module.
- */
-export interface ArchivePage {
-  /**
-   * Provider discovery order retained despite concurrent acquisition.
-   */
-  readonly order?: number;
-
-  /**
-   * Provider-supplied resource key used instead of the destination for duplicate suppression.
-   */
-  readonly dedupeKey?: string;
-
-  /**
-   * Canonical source URL.
-   */
-  readonly url: string;
-
-  /**
-   * Searchable document title.
-   */
-  readonly title: string;
-
-  /**
-   * Acquisition strategy used by the provider.
-   */
-  readonly strategy: DownloadStrategy;
-
-  /**
-   * Absolute path selected beneath the archive root.
-   */
-  readonly destination: string;
-
-  /**
-   * Complete Markdown document to write.
-   */
-  readonly content: string;
-}
-
-/**
- * One optional site-supplied discovery index preserved verbatim in the archive.
- */
-export interface ArchiveIndex {
-  /**
-   * Provider discovery order used to resolve destination collisions deterministically.
-   */
-  readonly order?: number;
-
-  /**
-   * Provider-supplied resource key used instead of the destination for duplicate suppression.
-   */
-  readonly dedupeKey?: string;
-
-  /**
-   * Canonical source URL.
-   */
-  readonly url: string;
-
-  /**
-   * Absolute path selected beneath the archive root.
-   */
-  readonly destination: string;
-
-  /**
-   * Unmodified index content supplied by the documentation site.
-   */
-  readonly content: string;
-}
-
-/**
- * Recoverable provider or resource failure included in a partial manifest.
- */
-export interface ArchiveFailure {
-  /**
-   * Resource that could not be archived.
-   */
-  readonly url: string;
-
-  /**
-   * Human-readable normalized failure reason.
-   */
-  readonly message: string;
-}
-
-/**
- * Provider-facing interface for recording resources without owning archive state.
- */
-export interface ArchiveRecorder {
-  /**
-   * Writes one normalized page unless its destination was already claimed.
-   */
-  readonly writePage: (
-    page: ArchivePage,
-  ) => Effect.Effect<boolean, ArchiveRunError, FileSystem.FileSystem>;
-
-  /**
-   * Writes one site-supplied discovery index unless its destination was already claimed.
-   */
-  readonly writeIndex: (
-    index: ArchiveIndex,
-  ) => Effect.Effect<boolean, ArchiveRunError, FileSystem.FileSystem>;
-
-  /**
-   * Queues one media resource unless its destination was already claimed.
-   */
-  readonly downloadMedia: (
-    media: ArchiveMedia,
-  ) => Effect.Effect<boolean, ArchiveRunError, FileSystem.FileSystem | HttpClient.HttpClient>;
-
-  /**
-   * Records a recoverable provider failure without aborting the archive attempt.
-   */
-  readonly recordFailure: (failure: ArchiveFailure) => Effect.Effect<void>;
-}
-
-/**
- * Completion metadata returned by provider acquisition.
- */
-export interface ArchiveAcquisition {
-  /**
-   * Whether undispatched pages or repository entries remained.
-   */
-  readonly truncated: boolean;
-}
-
-/**
- * Stable user-facing result shared by provider adapters.
- */
-export interface ArchiveRunSummary {
-  /**
-   * Provider adapter that produced this archive.
-   */
-  readonly provider: ProviderKind;
-
-  /**
-   * Absolute archive directory.
-   */
-  readonly rootDirectory: string;
-
-  /**
-   * Number of page files successfully written.
-   */
-  readonly pagesDownloaded: number;
-
-  /**
-   * Number of media files successfully written.
-   */
-  readonly mediaDownloaded: number;
-
-  /**
-   * Number of optional site-supplied discovery indexes successfully written.
-   */
-  readonly indexesDownloaded: number;
-
-  /**
-   * Number of stale owned files removed.
-   */
-  readonly filesRemoved: number;
-
-  /**
-   * Number of locally modified stale files preserved.
-   */
-  readonly filesPreserved: number;
-
-  /**
-   * Number of stale-file cleanup operations that failed.
-   */
-  readonly cleanupFailures: number;
-
-  /**
-   * Whether the provider left resources undispatched.
-   */
-  readonly truncated: boolean;
-
-  /**
-   * Search index entries for pages written by this run.
-   */
-  readonly pages: ReadonlyArray<{ readonly url: string; readonly title: string }>;
-
-  /**
-   * Recoverable resource failures that made the run partial.
-   */
-  readonly failures: ReadonlyArray<{ readonly url: string; readonly message: string }>;
-}
-
-/**
- * Typed infrastructure or archive-policy failure that aborts a run.
- */
-export class ArchiveRunError extends Data.TaggedError('ArchiveRunError')<{
-  /**
-   * Operation that could not be completed.
-   */
-  readonly operation: string;
-
-  /**
-   * Human-readable failure reason.
-   */
-  readonly message: string;
-
-  /**
-   * Original failure retained for diagnostics.
-   */
-  readonly cause: unknown;
-}> {}
+import { announceDeferrals, summarizeRateLimits } from './rate-limit-report.ts';
+import {
+  CurrentExecutionPermit,
+  CurrentRequestLimits,
+  DEFAULT_MAX_RATE_LIMIT_WAIT_SECONDS,
+  deferralOf,
+  makeRequestActivity,
+  secondsToMs,
+} from './request-policy.ts';
 
 /**
  * Converts an unknown infrastructure failure into the archive module's typed error channel.
@@ -397,6 +151,21 @@ type ArchiveState = {
    * Limits concurrent media downloads to the run's concurrency.
    */
   readonly mediaSemaphore: Semaphore.Semaphore;
+
+  /**
+   * Media claimed but neither saved nor failed.
+   */
+  readonly pendingMedia: Set<ArchiveMedia>;
+
+  /**
+   * Background media downloads.
+   */
+  readonly mediaFibers: FiberSet.FiberSet<void>;
+
+  /**
+   * Rate-limit bookkeeping of this run.
+   */
+  readonly activity: RequestActivity;
 };
 
 /**
@@ -423,6 +192,9 @@ export const runArchive = Effect.fn('runArchive')(function* <E, R>(
     claimedResources: new Set(),
     destinationSemaphores: new Map(),
     mediaSemaphore: yield* Semaphore.make(options.concurrency),
+    pendingMedia: new Set(),
+    mediaFibers: yield* FiberSet.make<void>(),
+    activity: makeRequestActivity(),
   };
   const recorder: ArchiveRecorder = {
     writePage: writePageWith(state),
@@ -430,9 +202,27 @@ export const runArchive = Effect.fn('runArchive')(function* <E, R>(
     downloadMedia: downloadMediaWith(state),
     recordFailure: recordFailureWith(state),
   };
-  const acquisition = yield* acquire(recorder);
+  const acquisition = yield* acquire(recorder).pipe(
+    Effect.provideService(CurrentRequestLimits, {
+      concurrency: options.concurrency,
+      requestsPerSecond: options.requestsPerSecond,
+      maxRateLimitWaitMs: secondsToMs(
+        options.maxRateLimitWait ?? DEFAULT_MAX_RATE_LIMIT_WAIT_SECONDS,
+      ),
+      verbose: options.verbose ?? false,
+      activity: state.activity,
+      queued: () => countPending(state),
+    }),
+  );
+  yield* FiberSet.awaitEmpty(state.mediaFibers);
   return yield* summarizeRun(state, acquisition);
-});
+}, Effect.scoped);
+
+/**
+ * Counts everything the run still has to do, including media.
+ */
+const countPending = (state: ArchiveState): number =>
+  (state.options.countPending?.() ?? 0) + state.pendingMedia.size;
 
 /**
  * Returns the per-destination permit that serializes ownership checks and writes.
@@ -556,10 +346,10 @@ const writeIndexWith =
     });
 
 /**
- * Claims and downloads one media request under the run concurrency limit.
+ * Claims one media request and downloads it in the background under the run concurrency limit.
  *
  * Media failures are recorded and reported but never abort the run; the page that referenced the
- * media still succeeds and keeps its remote link.
+ * media still succeeds.
  */
 const downloadMediaWith =
   (state: ArchiveState): ArchiveRecorder['downloadMedia'] =>
@@ -570,10 +360,27 @@ const downloadMediaWith =
         return false;
       }
 
-      return yield* state.mediaSemaphore
-        .withPermit(writeMedia(state, media, claim))
-        .pipe(Effect.catch((error) => recordMediaFailure(state, media, error)));
+      state.pendingMedia.add(media);
+      yield* FiberSet.run(state.mediaFibers, settleMedia(state, media, claim));
+      return true;
     });
+
+/**
+ * Downloads one claimed media resource and settles it as saved or failed. Media of a paused origin
+ * stays pending.
+ */
+const settleMedia = (state: ArchiveState, media: ArchiveMedia, claim: ResourceClaim) =>
+  state.mediaSemaphore
+    .withPermit(
+      writeMedia(state, media, claim).pipe(
+        Effect.provideService(CurrentExecutionPermit, state.mediaSemaphore),
+      ),
+    )
+    .pipe(
+      Effect.catch((error) =>
+        deferralOf(error) ? Effect.void : recordMediaFailure(state, media, error),
+      ),
+    );
 
 /**
  * Fetches one claimed media resource and writes it to its destination.
@@ -588,22 +395,20 @@ const writeMedia = (state: ArchiveState, media: ArchiveMedia, claim: ResourceCla
     });
     yield* writeOwnedFile(state, claim, file, content);
     state.counts.mediaDownloaded += 1;
-    return true;
+    state.pendingMedia.delete(media);
   });
 
 /**
- * Records a media download failure, tells the run's observer about it and reports the media as not
- * written.
+ * Records a media download failure and tells the run's observer about it.
  */
 const recordMediaFailure = (state: ArchiveState, media: ArchiveMedia, error: unknown) =>
   Effect.gen(function* () {
     const failure = { url: media.url, message: causeMessage(error) };
+    state.pendingMedia.delete(media);
     state.failures.push(failure);
     if (state.options.onMediaFailure) {
       yield* state.options.onMediaFailure(failure);
     }
-
-    return false;
   });
 
 /**
@@ -626,6 +431,7 @@ const summarizeRun = (state: ArchiveState, acquisition: ArchiveAcquisition) =>
     const orderedPages = state.pages
       .toSorted((left, right) => left.order - right.order || left.sequence - right.sequence)
       .map(({ url, title }) => ({ url, title }));
+    const rateLimit = summarizeRateLimits(state.activity, countPending(state));
     const manifest = yield* finalizeManifest(rootDirectory, {
       provider: options.provider,
       source: options.source,
@@ -640,7 +446,10 @@ const summarizeRun = (state: ArchiveState, acquisition: ArchiveAcquisition) =>
       files: [...state.files.values()].map(({ file }) => file),
       truncated: acquisition.truncated,
       cleanupEnabled: options.cleanupEnabled,
+      ...omitUndefined({ rateLimit }),
     }).pipe(Effect.mapError(archiveRunError('finalize manifest')));
+    yield* announceDeferrals(state.activity, orderedPages.length, countPending(state));
+
     return {
       provider: options.provider,
       rootDirectory,
@@ -653,5 +462,6 @@ const summarizeRun = (state: ArchiveState, acquisition: ArchiveAcquisition) =>
       truncated: acquisition.truncated,
       pages: orderedPages,
       failures,
+      ...omitUndefined({ rateLimit }),
     } satisfies ArchiveRunSummary;
   });

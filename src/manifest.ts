@@ -3,10 +3,12 @@ import { createHash, randomUUID } from 'node:crypto';
 import * as path from 'node:path';
 
 import type { OutputBoundary } from './output-boundary.ts';
+import type { RateLimitReport } from './rate-limit-report.ts';
 
 import { ARCHIVE_LOCK_FILENAME } from './archive-lock.ts';
 import { archiveConfigFilename, legacyArchiveConfigFilename } from './config.ts';
 import { encodeIndentedJsonFile } from './json-text.ts';
+import { omitUndefined } from './omit-undefined.ts';
 import { makeOutputBoundary } from './output-boundary.ts';
 
 /**
@@ -145,6 +147,11 @@ export interface ManifestRun {
    * Whether an otherwise successful crawl may remove stale owned files.
    */
   readonly cleanupEnabled: boolean;
+
+  /**
+   * Rate-limit outcome; pending work makes the run partial.
+   */
+  readonly rateLimit?: RateLimitReport;
 }
 
 /**
@@ -458,7 +465,8 @@ export const finalizeManifest = Effect.fn('finalizeManifest')(function* (
   const staleFiles = previousOwned.filter((file) => !currentPaths.has(file.path));
 
   // Stale files are only removed after a complete run, so a partial crawl can never delete good content.
-  const crawlSucceeded = run.failures.length === 0 && !run.truncated;
+  const isDeferred = run.rateLimit !== undefined && run.rateLimit.pending > 0;
+  const crawlSucceeded = run.failures.length === 0 && !run.truncated && !isDeferred;
   const cleanupEligible = crawlSucceeded && run.cleanupEnabled;
   const cleanupResults = cleanupEligible
     ? yield* Effect.forEach(
@@ -511,6 +519,7 @@ export const finalizeManifest = Effect.fn('finalizeManifest')(function* (
     strategies: run.strategies,
     failures: run.failures,
     truncated: run.truncated,
+    ...omitUndefined({ rateLimit: run.rateLimit }),
     files: currentFiles,
     ownedFiles,
     cleanup: {

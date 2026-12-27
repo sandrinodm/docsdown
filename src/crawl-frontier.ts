@@ -6,6 +6,21 @@ import { isInScope, isMediaUrl, pageFilePath } from './paths.ts';
 const IGNORED_CRAWL_PATH_PATTERN = /\/cdn-cgi\/l\/email-protection\/?$/u;
 
 /**
+ * One page waiting to be crawled.
+ */
+export type FrontierPage = {
+  /**
+   * Page URL without its fragment.
+   */
+  readonly url: URL;
+
+  /**
+   * Discovery position, which orders the archive's pages.
+   */
+  readonly order: number;
+};
+
+/**
  * Breadth-first crawl queue that admits each page once, whichever alias it is reached through.
  */
 export type CrawlFrontier = {
@@ -13,6 +28,12 @@ export type CrawlFrontier = {
    * Whether discovered pages are still waiting to be crawled.
    */
   readonly hasPending: () => boolean;
+
+  /**
+   * Counts the work this run still has to do: queued pages the page limit allows, pages in flight,
+   * deferred pages and deferred navigation lookups.
+   */
+  readonly countPending: () => number;
 
   /**
    * Marks a URL as handled without crawling it, such as a preserved `llms.txt` index.
@@ -26,9 +47,24 @@ export type CrawlFrontier = {
   readonly enqueue: (link: URL) => void;
 
   /**
-   * Removes up to `size` pages, never dispatching more than `maxPages` pages over the whole crawl.
+   * Removes up to `size` pages, never dispatching more than the page limit over the whole crawl.
    */
-  readonly takeBatch: (size: number, maxPages: number | undefined) => Array<URL>;
+  readonly takeBatch: (size: number) => Array<FrontierPage>;
+
+  /**
+   * Marks a dispatched page as finished, successfully or not.
+   */
+  readonly settle: (page: FrontierPage) => void;
+
+  /**
+   * Records that a saved page still needs its HTML navigation looked up.
+   */
+  readonly awaitNavigation: (url: URL) => void;
+
+  /**
+   * Records that a saved page's navigation was looked up.
+   */
+  readonly settleNavigation: (url: URL) => void;
 };
 
 /**
@@ -58,16 +94,41 @@ export const pageDestination = (rootDirectory: string, url: URL): string =>
   pageFilePath(rootDirectory, new URL(crawlPageKey(url)));
 
 /**
- * Starts a crawl frontier holding only `startUrl`, admitting later links that stay within
- * `scopePath` on the start URL's origin.
+ * Limits and starting point of one crawl.
  */
-export const makeCrawlFrontier = (startUrl: URL, scopePath: string): CrawlFrontier => {
-  const pending: Array<URL> = [startUrl];
+export type CrawlFrontierOptions = {
+  /**
+   * Page the crawl starts from.
+   */
+  readonly startUrl: URL;
+
+  /**
+   * Path prefix later links must stay within, on the start URL's origin.
+   */
+  readonly scopePath: string;
+
+  /**
+   * Most pages to dispatch, or `undefined` for the whole scope.
+   */
+  readonly maxPages: number | undefined;
+};
+
+/**
+ * Starts a crawl frontier holding only the start URL.
+ */
+export const makeCrawlFrontier = (options: CrawlFrontierOptions): CrawlFrontier => {
+  const { startUrl, scopePath, maxPages = Number.POSITIVE_INFINITY } = options;
+  const pending: Array<FrontierPage> = [{ url: startUrl, order: 0 }];
+  const unsettled = new Set<FrontierPage>();
+  const navigation = new Set<string>();
   const seen = new Set([crawlPageKey(startUrl)]);
   let dispatched = 0;
+  let nextOrder = 1;
 
   return {
     hasPending: () => pending.length > 0,
+    countPending: () =>
+      Math.min(pending.length, maxPages - dispatched) + unsettled.size + navigation.size,
     exclude: (url) => {
       seen.add(crawlPageKey(url));
     },
@@ -86,13 +147,25 @@ export const makeCrawlFrontier = (startUrl: URL, scopePath: string): CrawlFronti
       }
 
       seen.add(key);
-      pending.push(url);
+      pending.push({ url, order: nextOrder++ });
     },
-    takeBatch: (size, maxPages) => {
-      const remaining = maxPages === undefined ? size : Math.min(size, maxPages - dispatched);
-      const batch = pending.splice(0, remaining);
+    takeBatch: (size) => {
+      const batch = pending.splice(0, Math.min(size, maxPages - dispatched));
       dispatched += batch.length;
+      for (const page of batch) {
+        unsettled.add(page);
+      }
+
       return batch;
+    },
+    settle: (page) => {
+      unsettled.delete(page);
+    },
+    awaitNavigation: (url) => {
+      navigation.add(url.href);
+    },
+    settleNavigation: (url) => {
+      navigation.delete(url.href);
     },
   };
 };

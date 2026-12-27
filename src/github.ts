@@ -4,7 +4,7 @@ import { Console, Effect, Result } from 'effect';
 import * as HttpClient from 'effect/http/HttpClient';
 import * as path from 'node:path';
 
-import type { ArchiveRecorder } from './archive-run.ts';
+import type { ArchiveRecorder } from './archive-run.types.ts';
 import type { GitHubFileUrls, GitHubProviderConfig } from './github-api.ts';
 import type { GitHubSnapshotPlan, GitHubTarget } from './github-snapshot.ts';
 import type { LocalizationPolicy } from './markdown.ts';
@@ -30,6 +30,7 @@ import { localizeDocument } from './markdown.ts';
 import { omitUndefined } from './omit-undefined.ts';
 import { packageUserAgent } from './package.ts';
 import { mediaFilePath, safeDecode } from './paths.ts';
+import { deferralOf } from './request-policy.ts';
 
 /**
  * Production GitHub endpoints used by automatic provider dispatch.
@@ -120,6 +121,16 @@ type GitHubSnapshotRun = {
    * Repository paths of the planned Markdown files, which links may be rewritten to.
    */
   readonly selectedPaths: ReadonlySet<string>;
+
+  /**
+   * Work left besides media: the repository lookup at first, then the planned pages.
+   */
+  readonly progress: {
+    /**
+     * Number of unfinished steps.
+     */
+    pending: number;
+  };
 };
 
 /**
@@ -138,6 +149,7 @@ export const downloadGitHubRepository = Effect.fn('downloadGitHubRepository')(fu
     resolveGitHubScopes(target, options.githubPaths ?? []),
   );
   const rootDirectory = path.resolve(options.outputDirectory);
+  const progress = { pending: 1 };
   return yield* runArchive(
     omitUndefined({
       provider: 'github' as const,
@@ -146,11 +158,22 @@ export const downloadGitHubRepository = Effect.fn('downloadGitHubRepository')(fu
       scopePaths: requestedScopes.length === 0 ? ['/'] : requestedScopes,
       outputDirectory: rootDirectory,
       concurrency: options.concurrency,
+      requestsPerSecond: options.requestsPerSecond,
+      maxRateLimitWait: options.maxRateLimitWait,
+      verbose: options.verbose,
+      countPending: () => progress.pending,
       maxMediaBytes: options.maxMediaBytes,
       cleanupEnabled: !options.keepStale,
       onMediaFailure: options.verbose ? reportMediaFailure : undefined,
     }),
-    (archive) => acquireGitHubSnapshot({ options, config, target, rootDirectory, archive }),
+    (archive) =>
+      acquireGitHubSnapshot({ options, config, target, rootDirectory, archive, progress }).pipe(
+        // GitHub paused before the snapshot was planned: there is nothing to download yet.
+        Effect.catchIf(
+          (error) => deferralOf(error) !== undefined,
+          () => Effect.succeed({ truncated: false }),
+        ),
+      ),
   );
 });
 
@@ -165,7 +188,10 @@ const reportMediaFailure = (failure: { readonly url: string; readonly message: s
  * scope holds no Markdown or no page could be downloaded.
  */
 const acquireGitHubSnapshot = Effect.fn('acquireGitHubSnapshot')(function* (
-  request: Pick<GitHubSnapshotRun, 'options' | 'target' | 'rootDirectory' | 'archive'> & {
+  request: Pick<
+    GitHubSnapshotRun,
+    'options' | 'target' | 'rootDirectory' | 'archive' | 'progress'
+  > & {
     readonly config: GitHubProviderConfig;
   },
 ) {
@@ -208,8 +234,10 @@ const acquireGitHubSnapshot = Effect.fn('acquireGitHubSnapshot')(function* (
     fileUrls: makeFileUrls(config, target, ref),
     selectedPaths: new Set(plan.markdown.map((entry) => entry.path)),
   };
+  request.progress.pending = plan.markdown.length;
+
   const pagesDownloaded = yield* downloadGitHubPages(run);
-  if (pagesDownloaded === 0) {
+  if (pagesDownloaded === 0 && request.progress.pending === 0) {
     return yield* new DownloadError({
       url: options.url,
       message: `No Markdown files could be downloaded from ${options.url}`,
@@ -220,15 +248,21 @@ const acquireGitHubSnapshot = Effect.fn('acquireGitHubSnapshot')(function* (
 });
 
 /**
- * Downloads every planned page, recording and printing each failure. Returns how many pages were
- * written.
+ * Downloads every planned page, recording and printing each failure. Pages of a paused origin stay
+ * pending. Returns how many pages were written.
  */
 const downloadGitHubPages = Effect.fn('downloadGitHubPages')(function* (run: GitHubSnapshotRun) {
   const results = yield* Effect.forEach(
     run.plan.markdown,
     ({ path: filePath }, order) =>
       Effect.result(downloadGitHubPage(run, filePath, order)).pipe(
-        Effect.map((result) => ({ filePath, result })),
+        Effect.map((result) => {
+          if (Result.isSuccess(result) || !deferralOf(result.failure)) {
+            run.progress.pending -= 1;
+          }
+
+          return { filePath, result };
+        }),
       ),
     { concurrency: run.options.concurrency },
   );
@@ -237,6 +271,10 @@ const downloadGitHubPages = Effect.fn('downloadGitHubPages')(function* (run: Git
   for (const { filePath, result } of results) {
     if (Result.isSuccess(result)) {
       pagesDownloaded += 1;
+      continue;
+    }
+
+    if (deferralOf(result.failure)) {
       continue;
     }
 
